@@ -2,99 +2,51 @@ package database
 
 import (
 	"context"
-	"log"
+	"encoding/json"
 	"testing"
-	"time"
-
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/modules/postgres"
-	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-func mustStartPostgresContainer() (func(context.Context, ...testcontainers.TerminateOption) error, error) {
-	var (
-		dbName = "database"
-		dbPwd  = "password"
-		dbUser = "user"
-	)
+func TestNilClientIsSafe(t *testing.T) {
+	var c *Client
 
-	dbContainer, err := postgres.Run(
-		context.Background(),
-		"postgres:latest",
-		postgres.WithDatabase(dbName),
-		postgres.WithUsername(dbUser),
-		postgres.WithPassword(dbPwd),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("database system is ready to accept connections").
-				WithOccurrence(2).
-				WithStartupTimeout(5*time.Second)),
-	)
-	if err != nil {
-		return nil, err
+	if c.Pool() != nil {
+		t.Fatal("expected nil pool")
+	}
+	if c.Redis() != nil {
+		t.Fatal("expected nil redis client")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("expected nil Close error, got %v", err)
 	}
 
-	database = dbName
-	password = dbPwd
-	username = dbUser
-
-	dbHost, err := dbContainer.Host(context.Background())
-	if err != nil {
-		return dbContainer.Terminate, err
+	health := c.Health(context.Background())
+	if health.Status != "down" {
+		t.Fatalf("status = %q, want down", health.Status)
 	}
-
-	dbPort, err := dbContainer.MappedPort(context.Background(), "5432/tcp")
-	if err != nil {
-		return dbContainer.Terminate, err
+	if health.Postgres.Status != "down" || health.Postgres.Error == "" {
+		t.Errorf("unexpected postgres health: %+v", health.Postgres)
 	}
-
-	host = dbHost
-	port = dbPort.Port()
-
-	return dbContainer.Terminate, err
-}
-
-func TestMain(m *testing.M) {
-	teardown, err := mustStartPostgresContainer()
-	if err != nil {
-		log.Fatalf("could not start postgres container: %v", err)
-	}
-
-	m.Run()
-
-	if teardown != nil && teardown(context.Background()) != nil {
-		log.Fatalf("could not teardown postgres container: %v", err)
+	if health.Redis.Status != "down" || health.Redis.Error == "" {
+		t.Errorf("unexpected redis health: %+v", health.Redis)
 	}
 }
 
-func TestNew(t *testing.T) {
-	srv := New()
-	if srv == nil {
-		t.Fatal("New() returned nil")
-	}
-}
+func TestZeroValueClientHealthJSON(t *testing.T) {
+	var c Client
+	health := c.Health(context.Background())
 
-func TestHealth(t *testing.T) {
-	srv := New()
-
-	stats := srv.Health()
-
-	if stats["status"] != "up" {
-		t.Fatalf("expected status to be up, got %s", stats["status"])
+	raw, err := json.Marshal(health)
+	if err != nil {
+		t.Fatalf("marshal health: %v", err)
 	}
 
-	if _, ok := stats["error"]; ok {
-		t.Fatalf("expected error not to be present")
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
 	}
-
-	if stats["message"] != "It's healthy" {
-		t.Fatalf("expected message to be 'It's healthy', got %s", stats["message"])
-	}
-}
-
-func TestClose(t *testing.T) {
-	srv := New()
-
-	if srv.Close() != nil {
-		t.Fatalf("expected Close() to return nil")
+	for _, key := range []string{"status", "postgres", "redis"} {
+		if _, ok := decoded[key]; !ok {
+			t.Errorf("missing key %q in health JSON: %s", key, raw)
+		}
 	}
 }

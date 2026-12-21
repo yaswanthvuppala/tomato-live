@@ -2,114 +2,203 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"log"
-	"os"
-	"strconv"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
-	_ "github.com/joho/godotenv/autoload"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"tomato-live/internal/config"
 )
 
-// Service represents a service that interacts with a database.
-type Service interface {
-	// Health returns a map of health status information.
-	// The keys and values in the map are service-specific.
-	Health() map[string]string
-
-	// Close terminates the database connection.
-	// It returns an error if the connection cannot be closed.
-	Close() error
-}
-
-type service struct {
-	db *sql.DB
-}
-
-var (
-	database   = os.Getenv("BLUEPRINT_DB_DATABASE")
-	password   = os.Getenv("BLUEPRINT_DB_PASSWORD")
-	username   = os.Getenv("BLUEPRINT_DB_USERNAME")
-	port       = os.Getenv("BLUEPRINT_DB_PORT")
-	host       = os.Getenv("BLUEPRINT_DB_HOST")
-	schema     = os.Getenv("BLUEPRINT_DB_SCHEMA")
-	dbInstance *service
+const (
+	connectTimeout = 5 * time.Second
+	redisIOTimeout = 3 * time.Second
+	healthTimeout  = 2 * time.Second
 )
 
-func New() Service {
-	// Reuse Connection
-	if dbInstance != nil {
-		return dbInstance
-	}
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable&search_path=%s", username, password, host, port, database, schema)
-	db, err := sql.Open("pgx", connStr)
+// Client bundles Tomato Live's concurrency-safe PostgreSQL pool and Redis client.
+type Client struct {
+	pool  *pgxpool.Pool
+	redis *redis.Client
+}
+
+// HealthStatus is the structured JSON payload returned by GET /health.
+type HealthStatus struct {
+	Status   string         `json:"status"`
+	Postgres PostgresHealth `json:"postgres"`
+	Redis    RedisHealth    `json:"redis"`
+}
+
+// PostgresHealth describes PostgreSQL reachability and pgxpool statistics.
+type PostgresHealth struct {
+	Status            string `json:"status"`
+	LatencyMs         int64  `json:"latency_ms"`
+	TotalConns        int32  `json:"total_conns"`
+	AcquiredConns     int32  `json:"acquired_conns"`
+	IdleConns         int32  `json:"idle_conns"`
+	ConstructingConns int32  `json:"constructing_conns"`
+	MaxConns          int32  `json:"max_conns"`
+	Error             string `json:"error,omitempty"`
+}
+
+// RedisHealth describes Redis reachability and connection pool statistics.
+type RedisHealth struct {
+	Status     string `json:"status"`
+	LatencyMs  int64  `json:"latency_ms"`
+	TotalConns uint32 `json:"total_conns"`
+	IdleConns  uint32 `json:"idle_conns"`
+	StaleConns uint32 `json:"stale_conns"`
+	Error      string `json:"error,omitempty"`
+}
+
+// New initializes tuned pgxpool and go-redis clients and pings both dependencies.
+// If any step fails, resources opened earlier in this call are closed cleanly.
+func New(ctx context.Context, cfg config.Config) (*Client, error) {
+	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("parse postgres config: %w", err)
 	}
-	dbInstance = &service{
-		db: db,
+	poolCfg.MaxConns = cfg.DBMaxConns
+	poolCfg.MinConns = cfg.DBMinConns
+	poolCfg.MaxConnLifetime = cfg.DBMaxConnLifetime
+	poolCfg.MaxConnIdleTime = cfg.DBMaxConnIdleTime
+	poolCfg.HealthCheckPeriod = cfg.DBHealthCheckPeriod
+	poolCfg.ConnConfig.ConnectTimeout = connectTimeout
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("create postgres pool: %w", err)
 	}
-	return dbInstance
+
+	pgPingCtx, pgCancel := context.WithTimeout(ctx, connectTimeout)
+	defer pgCancel()
+	if err := pool.Ping(pgPingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+
+	redisOpts, err := redis.ParseURL(cfg.RedisURL)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("parse redis url: %w", err)
+	}
+	redisOpts.DialTimeout = connectTimeout
+	redisOpts.ReadTimeout = redisIOTimeout
+	redisOpts.WriteTimeout = redisIOTimeout
+
+	rdb := redis.NewClient(redisOpts)
+	rdPingCtx, rdCancel := context.WithTimeout(ctx, connectTimeout)
+	defer rdCancel()
+	if err := rdb.Ping(rdPingCtx).Err(); err != nil {
+		_ = rdb.Close()
+		pool.Close()
+		return nil, fmt.Errorf("ping redis: %w", err)
+	}
+
+	return &Client{
+		pool:  pool,
+		redis: rdb,
+	}, nil
 }
 
-// Health checks the health of the database connection by pinging the database.
-// It returns a map with keys indicating various health statistics.
-func (s *service) Health() map[string]string {
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+// Pool returns the underlying concurrency-safe PostgreSQL connection pool.
+func (c *Client) Pool() *pgxpool.Pool {
+	if c == nil {
+		return nil
+	}
+	return c.pool
+}
+
+// Redis returns the underlying concurrency-safe Redis client.
+func (c *Client) Redis() *redis.Client {
+	if c == nil {
+		return nil
+	}
+	return c.redis
+}
+
+// Health pings PostgreSQL and Redis independently using bounded timeouts.
+// It never terminates the process on transient errors.
+func (c *Client) Health(ctx context.Context) HealthStatus {
+	status := HealthStatus{
+		Status:   "down",
+		Postgres: checkPostgres(ctx, c.Pool()),
+		Redis:    checkRedis(ctx, c.Redis()),
+	}
+	if status.Postgres.Status == "up" && status.Redis.Status == "up" {
+		status.Status = "up"
+	}
+	return status
+}
+
+// Close releases Redis and PostgreSQL resources. Safe to call on a nil Client.
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	var redisErr error
+	if c.redis != nil {
+		redisErr = c.redis.Close()
+	}
+	if c.pool != nil {
+		c.pool.Close()
+	}
+	return redisErr
+}
+
+func checkPostgres(ctx context.Context, pool *pgxpool.Pool) PostgresHealth {
+	if pool == nil {
+		return PostgresHealth{Status: "down", Error: "postgres pool is not initialized"}
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
 
-	stats := make(map[string]string)
+	start := time.Now()
+	err := pool.Ping(pingCtx)
+	latencyMs := time.Since(start).Milliseconds()
 
-	// Ping the database
-	err := s.db.PingContext(ctx)
+	stats := pool.Stat()
+	res := PostgresHealth{
+		Status:            "up",
+		LatencyMs:         latencyMs,
+		TotalConns:        stats.TotalConns(),
+		AcquiredConns:     stats.AcquiredConns(),
+		IdleConns:         stats.IdleConns(),
+		ConstructingConns: stats.ConstructingConns(),
+		MaxConns:          stats.MaxConns(),
+	}
 	if err != nil {
-		stats["status"] = "down"
-		stats["error"] = fmt.Sprintf("db down: %v", err)
-		log.Fatalf("db down: %v", err) // Log the error and terminate the program
-		return stats
+		res.Status = "down"
+		res.Error = err.Error()
 	}
-
-	// Database is up, add more statistics
-	stats["status"] = "up"
-	stats["message"] = "It's healthy"
-
-	// Get database stats (like open connections, in use, idle, etc.)
-	dbStats := s.db.Stats()
-	stats["open_connections"] = strconv.Itoa(dbStats.OpenConnections)
-	stats["in_use"] = strconv.Itoa(dbStats.InUse)
-	stats["idle"] = strconv.Itoa(dbStats.Idle)
-	stats["wait_count"] = strconv.FormatInt(dbStats.WaitCount, 10)
-	stats["wait_duration"] = dbStats.WaitDuration.String()
-	stats["max_idle_closed"] = strconv.FormatInt(dbStats.MaxIdleClosed, 10)
-	stats["max_lifetime_closed"] = strconv.FormatInt(dbStats.MaxLifetimeClosed, 10)
-
-	// Evaluate stats to provide a health message
-	if dbStats.OpenConnections > 40 { // Assuming 50 is the max for this example
-		stats["message"] = "The database is experiencing heavy load."
-	}
-
-	if dbStats.WaitCount > 1000 {
-		stats["message"] = "The database has a high number of wait events, indicating potential bottlenecks."
-	}
-
-	if dbStats.MaxIdleClosed > int64(dbStats.OpenConnections)/2 {
-		stats["message"] = "Many idle connections are being closed, consider revising the connection pool settings."
-	}
-
-	if dbStats.MaxLifetimeClosed > int64(dbStats.OpenConnections)/2 {
-		stats["message"] = "Many connections are being closed due to max lifetime, consider increasing max lifetime or revising the connection usage pattern."
-	}
-
-	return stats
+	return res
 }
 
-// Close closes the database connection.
-// It logs a message indicating the disconnection from the specific database.
-// If the connection is successfully closed, it returns nil.
-// If an error occurs while closing the connection, it returns the error.
-func (s *service) Close() error {
-	log.Printf("Disconnected from database: %s", database)
-	return s.db.Close()
+func checkRedis(ctx context.Context, rdb *redis.Client) RedisHealth {
+	if rdb == nil {
+		return RedisHealth{Status: "down", Error: "redis client is not initialized"}
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, healthTimeout)
+	defer cancel()
+
+	start := time.Now()
+	err := rdb.Ping(pingCtx).Err()
+	latencyMs := time.Since(start).Milliseconds()
+
+	stats := rdb.PoolStats()
+	res := RedisHealth{
+		Status:     "up",
+		LatencyMs:  latencyMs,
+		TotalConns: stats.TotalConns,
+		IdleConns:  stats.IdleConns,
+		StaleConns: stats.StaleConns,
+	}
+	if err != nil {
+		res.Status = "down"
+		res.Error = err.Error()
+	}
+	return res
 }

@@ -1,40 +1,43 @@
-# Simple Makefile for a Go project
+# Simple Makefile for Tomato Live
 
-# Build the application
+.PHONY: all build run test itest clean watch docker-run docker-down migrate-up migrate-down migrate-verify
+
 all: build test
 
 build:
 	@echo "Building..."
-	
-	
-	@go build -o main.exe cmd/api/main.go
+	@go build -o main.exe ./cmd/api
 
-# Run the application
 run:
-	@go run cmd/api/main.go
-# Create DB container
-docker-run:
-	@docker compose up --build
+	@go run ./cmd/api
 
-# Shutdown DB container
+docker-run:
+	@docker compose up -d
+
 docker-down:
 	@docker compose down
 
-# Test the application
+migrate-up:
+	@go run ./cmd/migrate up
+
+migrate-down:
+	@go run ./cmd/migrate down
+
+migrate-verify:
+	@go run ./cmd/migrate verify
+
 test:
 	@echo "Testing..."
-	@go test ./... -v
-# Integrations Tests for the application
+	@go test -race ./... -v
+
 itest:
 	@echo "Running integration tests..."
-	@go test ./internal/database -v
+	@go test -tags=integration -race ./internal/database -v
 
-# Clean the binary
 clean:
 	@echo "Cleaning..."
-	@rm -f main
+	@rm -f main main.exe
 
-# Live Reload
 watch:
 	@powershell -ExecutionPolicy Bypass -Command "if (Get-Command air -ErrorAction SilentlyContinue) { \
 		air; \
@@ -45,5 +48,3 @@ watch:
 		air; \
 		Write-Output 'Watching...'; \
 	}"
-
-.PHONY: all build run test clean watch docker-run docker-down itest

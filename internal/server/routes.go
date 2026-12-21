@@ -4,60 +4,67 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+
+	"tomato-live/internal/database"
 )
 
 func (s *Server) RegisterRoutes() http.Handler {
 	mux := http.NewServeMux()
 
-	// Register routes
-	mux.HandleFunc("/", s.HelloWorldHandler)
+	// Exact root match ("GET /{$}") so unknown paths return 404 instead of 200.
+	mux.HandleFunc("GET /{$}", s.HelloWorldHandler)
+	mux.HandleFunc("GET /health", s.healthHandler)
 
-	mux.HandleFunc("/health", s.healthHandler)
-
-	// Wrap the mux with CORS middleware
 	return s.corsMiddleware(mux)
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Set CORS headers
-		w.Header().Set("Access-Control-Allow-Origin", "*") // Replace "*" with specific origins if needed
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
-		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token")
-		w.Header().Set("Access-Control-Allow-Credentials", "false") // Set to "true" if credentials are required
+		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Signature")
+		w.Header().Set("Access-Control-Allow-Credentials", "false")
 
-		// Handle preflight OPTIONS requests
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		// Proceed with the next handler
 		next.ServeHTTP(w, r)
 	})
 }
 
 func (s *Server) HelloWorldHandler(w http.ResponseWriter, r *http.Request) {
-	resp := map[string]string{"message": "Hello World"}
-	jsonResp, err := json.Marshal(resp)
+	writeJSON(w, http.StatusOK, map[string]string{"message": "Hello World"})
+}
+
+func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeJSON(w, http.StatusServiceUnavailable, database.HealthStatus{
+			Status:   "down",
+			Postgres: database.PostgresHealth{Status: "down", Error: "database client is not initialized"},
+			Redis:    database.RedisHealth{Status: "down", Error: "redis client is not initialized"},
+		})
+		return
+	}
+
+	status := s.db.Health(r.Context())
+	code := http.StatusOK
+	if status.Status != "up" {
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, status)
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	data, err := json.Marshal(payload)
 	if err != nil {
 		http.Error(w, "Failed to marshal response", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write(jsonResp); err != nil {
-		log.Printf("Failed to write response: %v", err)
-	}
-}
-
-func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
-	resp, err := json.Marshal(s.db.Health())
-	if err != nil {
-		http.Error(w, "Failed to marshal health check response", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write(resp); err != nil {
+	w.WriteHeader(status)
+	if _, err := w.Write(data); err != nil {
 		log.Printf("Failed to write response: %v", err)
 	}
 }

@@ -1,39 +1,40 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
-	"os"
-	"strconv"
 	"time"
 
-	_ "github.com/joho/godotenv/autoload"
-
+	"tomato-live/internal/config"
 	"tomato-live/internal/database"
 )
 
-type Server struct {
-	port int
-
-	db database.Service
+type healthChecker interface {
+	Health(ctx context.Context) database.HealthStatus
 }
 
-func NewServer() *http.Server {
-	port, _ := strconv.Atoi(os.Getenv("PORT"))
-	NewServer := &Server{
-		port: port,
+// Server owns HTTP routing and dependency handles for Tomato Live.
+type Server struct {
+	cfg config.Config
+	db  healthChecker
+}
 
-		db: database.New(),
+// NewServer constructs an *http.Server with explicit timeouts and registered routes.
+// Long-lived SSE endpoints (Day 4: GET /api/orders/{id}/track) clear WriteTimeout
+// per request via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
+func NewServer(cfg config.Config, db healthChecker) *http.Server {
+	s := &Server{
+		cfg: cfg,
+		db:  db,
 	}
 
-	// Declare Server config
-	server := &http.Server{
-		Addr:         fmt.Sprintf(":%d", NewServer.port),
-		Handler:      NewServer.RegisterRoutes(),
-		IdleTimeout:  time.Minute,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 30 * time.Second,
+	return &http.Server{
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           s.RegisterRoutes(),
+		IdleTimeout:       time.Minute,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
 	}
-
-	return server
 }

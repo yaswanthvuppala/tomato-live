@@ -2,57 +2,79 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"tomato-live/internal/config"
+	"tomato-live/internal/database"
 	"tomato-live/internal/server"
 )
 
-func gracefulShutdown(apiServer *http.Server, done chan bool) {
-	// Create context that listens for the interrupt signal from the OS.
+const (
+	startupTimeout  = 10 * time.Second
+	shutdownTimeout = 10 * time.Second
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Printf("fatal: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Listen for the interrupt signal.
-	<-ctx.Done()
+	initCtx, initCancel := context.WithTimeout(ctx, startupTimeout)
+	defer initCancel()
 
-	log.Println("shutting down gracefully, press Ctrl+C again to force")
-	stop() // Allow Ctrl+C to force shutdown
+	db, err := database.New(initCtx, cfg)
+	if err != nil {
+		return fmt.Errorf("initialize databases: %w", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("error closing database clients: %v", err)
+		}
+	}()
 
-	// The context is used to inform the server it has 5 seconds to finish
-	// the request it is currently handling
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := apiServer.Shutdown(ctx); err != nil {
-		log.Printf("Server forced to shutdown with error: %v", err)
+	apiServer := server.NewServer(cfg, db)
+	errCh := make(chan error, 1)
+
+	go func() {
+		log.Printf("Tomato Live listening on %s (env=%s)", apiServer.Addr, cfg.AppEnv)
+		if err := apiServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("http server error: %w", err)
+	case <-ctx.Done():
+		log.Println("shutting down gracefully, press Ctrl+C again to force")
+		stop()
 	}
 
-	log.Println("Server exiting")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
 
-	// Notify the main goroutine that the shutdown is complete
-	done <- true
-}
-
-func main() {
-
-	server := server.NewServer()
-
-	// Create a done channel to signal when the shutdown is complete
-	done := make(chan bool, 1)
-
-	// Run graceful shutdown in a separate goroutine
-	go gracefulShutdown(server, done)
-
-	err := server.ListenAndServe()
-	if err != nil && err != http.ErrServerClosed {
-		panic(fmt.Sprintf("http server error: %s", err))
+	if err := apiServer.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("graceful shutdown failed: %w", err)
 	}
 
-	// Wait for the graceful shutdown to complete
-	<-done
 	log.Println("Graceful shutdown complete.")
+	return nil
 }
