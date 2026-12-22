@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,10 +32,16 @@ var (
 	ErrForbiddenRole      = errors.New("role not allowed for self-registration")
 )
 
+// RiderSeeder optionally populates Redis GEO/heartbeat/ownership keys for newly created eval riders.
+type RiderSeeder interface {
+	SeedActorLocation(ctx context.Context, riderID, userID string, lat, lng float64) error
+}
+
 // Service implements M1 authentication, registration, and eval actor provisioning.
 type Service struct {
-	pool   *pgxpool.Pool
-	signer *Signer
+	pool        *pgxpool.Pool
+	signer      *Signer
+	riderSeeder RiderSeeder
 }
 
 // NewService constructs an auth Service backed by PostgreSQL and an HS256 JWT Signer.
@@ -42,6 +50,11 @@ func NewService(pool *pgxpool.Pool, signer *Signer) *Service {
 		pool:   pool,
 		signer: signer,
 	}
+}
+
+// SetRiderSeeder attaches an optional Redis seeder invoked after eval actor commits.
+func (s *Service) SetRiderSeeder(seeder RiderSeeder) {
+	s.riderSeeder = seeder
 }
 
 // UserDTO represents public user fields returned by auth endpoints (never password_hash).
@@ -262,6 +275,14 @@ func (s *Service) CreateEvalActors(ctx context.Context, req EvalActorsRequest) (
 		Customers:   make([]EvalCustomerActor, 0, req.Customers),
 	}
 
+	type riderSeed struct {
+		riderID string
+		userID  string
+		lat     float64
+		lng     float64
+	}
+	seeds := make([]riderSeed, 0, req.Riders)
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return EvalActorsResponse{}, fmt.Errorf("begin eval actors tx: %w", err)
@@ -305,6 +326,7 @@ func (s *Service) CreateEvalActors(ctx context.Context, req EvalActorsRequest) (
 			Token:    token,
 			Capacity: capacity,
 		})
+		seeds = append(seeds, riderSeed{riderID: riderID, userID: userID, lat: lat, lng: lng})
 	}
 
 	for i := 0; i < req.Restaurants; i++ {
@@ -381,6 +403,16 @@ func (s *Service) CreateEvalActors(ctx context.Context, req EvalActorsRequest) (
 
 	if err := tx.Commit(ctx); err != nil {
 		return EvalActorsResponse{}, fmt.Errorf("commit eval actors tx: %w", err)
+	}
+
+	if s.riderSeeder != nil && len(seeds) > 0 {
+		seedCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, rs := range seeds {
+			if err := s.riderSeeder.SeedActorLocation(seedCtx, rs.riderID, rs.userID, rs.lat, rs.lng); err != nil {
+				slog.Warn("failed to seed eval rider into redis", "rider_id", rs.riderID, "error", err)
+			}
+		}
 	}
 	return resp, nil
 }

@@ -63,6 +63,7 @@ func TestRegisterLoginAndEvalActorsIntegration(t *testing.T) {
 	var evalRiderIDs, evalRestIDs, evalCustIDs []string
 	t.Cleanup(func() {
 		pool := db.Pool()
+		rdb := db.Redis()
 		if len(evalRestIDs) > 0 {
 			rows, err := pool.Query(ctx, `SELECT owner_id FROM restaurants WHERE id = ANY($1::uuid[])`, evalRestIDs)
 			if err == nil {
@@ -96,6 +97,10 @@ func TestRegisterLoginAndEvalActorsIntegration(t *testing.T) {
 				if len(userIDs) > 0 {
 					_, _ = pool.Exec(ctx, `DELETE FROM users WHERE id = ANY($1::uuid[])`, userIDs)
 				}
+			}
+			for _, rid := range evalRiderIDs {
+				_ = rdb.ZRem(ctx, "riders:geo", rid).Err()
+				_ = rdb.Del(ctx, "rider:alive:"+rid, "rider:pos:"+rid, "rider:active_orders:"+rid, "rider:owner:"+rid).Err()
 			}
 		}
 		if len(evalCustIDs) > 0 {

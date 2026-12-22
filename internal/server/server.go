@@ -7,54 +7,112 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"tomato-live/internal/auth"
 	"tomato-live/internal/config"
 	"tomato-live/internal/database"
+	"tomato-live/internal/dispatch"
 	"tomato-live/internal/orders"
+	"tomato-live/internal/riders"
 )
 
 type healthChecker interface {
 	Health(ctx context.Context) database.HealthStatus
 }
 
-// Server owns HTTP routing and domain service handles for Tomato Live.
-type Server struct {
-	cfg       config.Config
-	db        healthChecker
-	jwtSigner *auth.Signer
-	authSvc   *auth.Service
-	ordersSvc *orders.Service
+// App bundles the configured HTTP server alongside background workers managed by cmd/api.
+type App struct {
+	HTTPServer     *http.Server
+	RidersService  *riders.Service
+	DispatchWorker *dispatch.Worker
+	DispatchQueue  *dispatch.RedisQueue
+	LocationStore  riders.LocationStore
 }
 
-// NewServer constructs an *http.Server with explicit timeouts, domain services, and middleware.
-// Long-lived SSE endpoints (Day 4: GET /api/orders/{id}/track) clear WriteTimeout
-// per request via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
-func NewServer(cfg config.Config, db *database.Client) (*http.Server, error) {
+// Server owns HTTP routing and domain service handles for Tomato Live.
+type Server struct {
+	cfg         config.Config
+	db          healthChecker
+	jwtSigner   *auth.Signer
+	authSvc     *auth.Service
+	ordersSvc   *orders.Service
+	ridersSvc   *riders.Service
+	dispatchSvc *dispatch.Service
+}
+
+// NewApp wires all domain services, cross-module hooks, HTTP routes, and background workers.
+func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 	signer, err := auth.NewSigner(cfg.JWTSecret, 24*time.Hour)
 	if err != nil {
 		return nil, fmt.Errorf("init jwt signer: %w", err)
 	}
 
 	var pool *pgxpool.Pool
+	var rdb *redis.Client
 	if db != nil {
 		pool = db.Pool()
+		rdb = db.Redis()
+	}
+
+	authSvc := auth.NewService(pool, signer)
+	ordersSvc := orders.NewService(pool)
+
+	var locStore riders.LocationStore
+	var queue *dispatch.RedisQueue
+	var dispatchWorker *dispatch.Worker
+	if rdb != nil {
+		locStore = riders.NewRedisLocationStore(rdb)
+		queue = dispatch.NewRedisQueue(rdb)
+		dispatchWorker = dispatch.NewWorker(pool, locStore, queue, dispatch.DefaultWorkerConfig())
+	}
+
+	ridersSvc := riders.NewService(pool, locStore)
+	var dispatchSvc *dispatch.Service
+	if pool != nil && queue != nil {
+		dispatchSvc = dispatch.NewService(pool, locStore, queue)
+		ordersSvc.SetDispatchEnqueuer(queue)
+	}
+	if locStore != nil {
+		authSvc.SetRiderSeeder(ridersSvc)
+		ordersSvc.SetActiveOrderTracker(ridersSvc)
 	}
 
 	s := &Server{
-		cfg:       cfg,
-		db:        db,
-		jwtSigner: signer,
-		authSvc:   auth.NewService(pool, signer),
-		ordersSvc: orders.NewService(pool),
+		cfg:         cfg,
+		db:          db,
+		jwtSigner:   signer,
+		authSvc:     authSvc,
+		ordersSvc:   ordersSvc,
+		ridersSvc:   ridersSvc,
+		dispatchSvc: dispatchSvc,
 	}
 
-	return &http.Server{
+	httpServer := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Port),
 		Handler:           s.RegisterRoutes(),
 		IdleTimeout:       time.Minute,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
+	}
+
+	return &App{
+		HTTPServer:     httpServer,
+		RidersService:  ridersSvc,
+		DispatchWorker: dispatchWorker,
+		DispatchQueue:  queue,
+		LocationStore:  locStore,
 	}, nil
+}
+
+// NewServer constructs an *http.Server with explicit timeouts, domain services, and middleware.
+// Long-lived SSE endpoints (Day 4: GET /api/orders/{id}/track) clear WriteTimeout
+// per request via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
+func NewServer(cfg config.Config, db *database.Client) (*http.Server, error) {
+	app, err := NewApp(cfg, db)
+	if err != nil {
+		return nil, err
+	}
+	return app.HTTPServer, nil
 }

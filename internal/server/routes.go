@@ -66,6 +66,47 @@ func (s *Server) RegisterRoutes() http.Handler {
 		)
 	}
 
+	if s.ridersSvc != nil && s.jwtSigner != nil {
+		mux.Handle("PATCH /api/riders/{id}/status",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRider, auth.RoleAdmin)(
+					http.HandlerFunc(s.ridersSvc.HandleUpdateStatus),
+				),
+			),
+		)
+		mux.Handle("POST /api/riders/{id}/location",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRider)(
+					http.HandlerFunc(s.ridersSvc.HandleUpdateLocation),
+				),
+			),
+		)
+	}
+
+	if s.dispatchSvc != nil && s.jwtSigner != nil {
+		mux.Handle("GET /api/riders/{id}/offers",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRider, auth.RoleAdmin)(
+					http.HandlerFunc(s.dispatchSvc.HandleListOffers),
+				),
+			),
+		)
+		mux.Handle("POST /api/riders/{id}/offers/{offerId}/reject",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRider)(
+					http.HandlerFunc(s.dispatchSvc.HandleRejectOffer),
+				),
+			),
+		)
+		mux.Handle("POST /api/riders/{id}/offers/{offerId}/accept",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRider)(
+					http.HandlerFunc(s.dispatchSvc.HandleAcceptOffer),
+				),
+			),
+		)
+	}
+
 	// logging wraps recover so recovered panics are logged with status 500.
 	return requestIDMiddleware(loggingMiddleware(recoverMiddleware(s.corsMiddleware(mux))))
 }

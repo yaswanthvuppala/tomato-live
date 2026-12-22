@@ -131,6 +131,8 @@ func TestOrdersIdempotencyConcurrencyAndRBACIntegration(t *testing.T) {
 		_, _ = pool.Exec(ctx, `DELETE FROM menu_items WHERE restaurant_id = $1`, restaurant.ID)
 		_, _ = pool.Exec(ctx, `DELETE FROM restaurants WHERE id = $1`, restaurant.ID)
 		_, _ = pool.Exec(ctx, `DELETE FROM riders WHERE id = $1`, rider.ID)
+		_ = db.Redis().ZRem(ctx, "riders:geo", rider.ID).Err()
+		_ = db.Redis().Del(ctx, "rider:alive:"+rider.ID, "rider:pos:"+rider.ID, "rider:active_orders:"+rider.ID, "rider:owner:"+rider.ID).Err()
 		userIDs := []string{cust1.ID, cust2.ID}
 		if restOwnerID != "" {
 			userIDs = append(userIDs, restOwnerID)

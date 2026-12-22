@@ -84,3 +84,190 @@ This document is updated after every day's work so every function, method, SQL c
 
 3. **If the accept transaction already locks the rider row with `SELECT ... FOR UPDATE`, why keep `CHECK (active_orders <= capacity)` in the database?**
    Application locks are our primary concurrency control, while the `CHECK` constraint is an unbypassable last line of defense (Invariant 2). If a future code path, admin script, or refactor forgot to lock or omitted `AND active_orders < capacity` in the `WHERE` clause, Postgres would immediately reject the update and roll back the entire transaction rather than silently corrupting rider capacity.
+
+---
+
+## Day 2 — M1 & M2 (Auth, RBAC, Eval Hook, Catalog, Idempotent Orders & FSM)
+
+### Files Added / Modified
+- **HTTP utilities:** `internal/httputil/httputil.go`, `internal/httputil/httputil_test.go`
+- **Auth (M1):** `internal/auth/password.go`, `internal/auth/jwt.go`, `internal/auth/middleware.go`, `internal/auth/service.go`, `internal/auth/handler.go`, `internal/auth/auth_test.go`, `internal/auth/integration_test.go` (`//go:build integration`)
+- **Orders & Catalog (M2):** `internal/orders/fsm.go`, `internal/orders/service.go`, `internal/orders/handler.go`, `internal/orders/fsm_test.go`, `internal/orders/integration_test.go` (`//go:build integration`)
+- **Server & Entrypoint:** `internal/server/middleware.go`, `internal/server/server.go`, `internal/server/routes.go`, `internal/server/routes_test.go`, `cmd/api/main.go`
+- **Dependencies:** added `golang.org/x/crypto` (for `bcrypt`). No changes made to `migrations/001_init.sql`.
+
+### Initial Order Status & M6 Handoff
+- `POST /api/orders` inserts new orders with `status = 'PENDING_PAYMENT'` (matching `migrations/001_init.sql` and `Schema.md`) and creates a paired 1:1 `payments` row with `status = 'PENDING'`.
+- In **M6** (Day 4/5), a verified `payment.succeeded` webhook transitions `payments.status = 'SUCCEEDED'` and atomically moves `orders.status` from `PENDING_PAYMENT` → `PLACED` (setting `placed_at = NOW()`). The restaurant owner then transitions `PLACED` → `ACCEPTED` → `READY`.
+- `READY` → `ASSIGNED` is intentionally blocked on `POST /api/orders/{id}/status` (`viaEndpoint: false`) so rider assignment can happen **only** through M4's atomic offer-accept transaction (`POST /api/riders/{id}/offers/{offerId}/accept`).
+
+### Day 3 Extension Note for `POST /api/eval/actors`
+Currently `CreateEvalActors` commits riders (`status = 'AVAILABLE'`, deterministic lat/lng offsets near `{"lat","lng"}`, `last_seen_at = NOW()`) to PostgreSQL only. On **Day 3 (M3)**, after `tx.Commit(ctx)` succeeds, we will add a Redis seeder call (`GEOADD riders:geo` + `SET rider:hb:<id> 1 EX <ttl>`) so eval riders immediately appear in dispatch `GEOSEARCH` queries without waiting for their first manual `POST /api/riders/:id/location` ping.
+
+---
+
+### Function-by-Function Reference
+
+#### Package `internal/httputil`
+
+| Function / Type | Signature | Responsibility & Backend Concept | Edge Cases |
+| --- | --- | --- | --- |
+| `WithRequestID` | `func WithRequestID(ctx context.Context, id string) context.Context` | Attaches correlation ID using an unexported `contextKey` type so other packages cannot collide on string keys. | Safe across goroutines (context values are immutable). |
+| `RequestID` | `func RequestID(ctx context.Context) string` | Safely extracts request ID from context. | Returns `""` if absent (never panics). |
+| `WriteJSON` | `func WriteJSON(w http.ResponseWriter, status int, payload any)` | Marshals JSON **before** writing HTTP status/headers so encoding errors never emit a truncated `2xx` response. | Logs write errors at debug level (e.g., client disconnected). |
+| `WriteError` | `func WriteError(w http.ResponseWriter, r *http.Request, status int, code, message string)` | Emits the uniform `{"error":{"code","message","request_id"}}` envelope. | Safely handles nil `r`. |
+| `DecodeStrictJSON` | `func DecodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error` | Caps body size with `http.MaxBytesReader` (default 1 MiB), rejects unknown fields (`DisallowUnknownFields`), rejects empty bodies, and performs a second `dec.Decode` to reject trailing garbage tokens. | Prevents DoS memory spikes and client-injected unexpected fields (like `total_paise`). |
+| `WriteDecodeError` | `func WriteDecodeError(w http.ResponseWriter, r *http.Request, err error)` | Maps `ErrPayloadTooLarge` → `413`, everything else → `400`. | Preserves error envelope structure. |
+| `ParseUUIDParam` | `func ParseUUIDParam(r *http.Request, name string) (string, error)` | Reads Go `ServeMux` wildcard via `r.PathValue(name)` and validates UUID syntax before touching Postgres. | Avoids Postgres `22P02` cast errors returning `500`. |
+| `ValidateUUID` | `func ValidateUUID(raw string) (string, error)` | Pure stdlib 36-char RFC-4122 hex+hyphen validator returning lowercased canonical form. | Reused for both path params and JSON body UUIDs. |
+
+#### Package `internal/auth` (M1)
+
+| Function / Method | Signature | Responsibility & SQL / Crypto Logic | Edge Cases |
+| --- | --- | --- | --- |
+| `HashPassword` | `func HashPassword(plain string) (string, error)` | Validates `8 <= len(plain) <= 72` and hashes with `bcrypt.DefaultCost`. | Explicitly rejects >72 bytes because bcrypt silently truncates past 72 bytes. |
+| `CheckPassword` | `func CheckPassword(hash, plain string) error` | Wraps `bcrypt.CompareHashAndPassword` (constant-time digest check). | Returns error on mismatch or malformed hash. |
+| `NewSigner` | `func NewSigner(secret string, ttl time.Duration) (*Signer, error)` | Builds an HS256 JWT signer using stdlib `crypto/hmac` + `crypto/sha256`. | Rejects empty secrets; defaults TTL to `24h`. |
+| `IsValidRole` | `func IsValidRole(role string) bool` | Matches the 4 roles in `users.role CHECK`. | Single allowlist reused in JWT and registration checks. |
+| `(*Signer).Sign` | `func (s *Signer) Sign(userID, role string) (string, error)` | Emits base64url compact `header.payload.signature` carrying `sub` (`users.id`), `role`, `iat`, `exp`. | Rejects empty `userID` or unknown `role`. |
+| `(*Signer).Verify` | `func (s *Signer) Verify(token string) (Claims, error)` | Splits into 3 segments, requires `alg == "HS256"`, decodes with `Strict()`, checks signature with constant-time `hmac.Equal`, validates `sub`/`role`/`exp`. | Blocks `alg="none"` confusion attacks, non-canonical base64 padding bits, and timing side channels. |
+| `(*Signer).computeMAC` | `func (s *Signer) computeMAC(signingInput string) []byte` | Computes HMAC-SHA256 over `"<headerB64>.<payloadB64>"`. | Reused identically by `Sign` and `Verify`. |
+| `WithClaims` / `ClaimsFromContext` | `func WithClaims(...) context.Context` / `func ClaimsFromContext(...) (Claims, bool)` | Stores/retrieves verified `Claims` via unexported `type claimsKey struct{}`. | Guarantees handlers can never confuse caller-injected keys with auth claims. |
+| `RequireAuth` | `func RequireAuth(signer *Signer, next http.Handler) http.Handler` | Parses `Authorization: Bearer <token>`, verifies JWT, attaches claims to context. | Returns `401 UNAUTHORIZED` on missing, malformed, invalid, or expired tokens. |
+| `RequireRole` | `func RequireRole(roles ...string) func(http.Handler) http.Handler` | Checks `ClaimsFromContext` role against an allowlist map built once at route wiring time. | Returns `401` if unauthenticated, `403 FORBIDDEN` on wrong role. |
+| `extractBearerToken` | `func extractBearerToken(header string) (string, bool)` | Case-insensitive `Bearer` extraction via `strings.Fields`. | Rejects extra trailing tokens or empty bearer value. |
+| `(*Service).Register` | `func (s *Service) Register(ctx context.Context, req RegisterRequest) (AuthResponse, error)` | Lowercases email, blocks self-registration as `admin` (`403`), hashes password, inserts `users` (plus `riders` row if `role == "rider"`) in one `pgx.Tx`, signs JWT. | Maps Postgres `23505` unique violation to `409 EMAIL_TAKEN`. |
+| `(*Service).Login` | `func (s *Service) Login(ctx context.Context, req LoginRequest) (AuthResponse, error)` | Queries `users LEFT JOIN riders` by `LOWER(email)` (uses `uq_users_email_lower`) and verifies bcrypt. | Returns identical `401` message for unknown email and wrong password to avoid user enumeration. |
+| `(*Service).CreateEvalActors` | `func (s *Service) CreateEvalActors(ctx context.Context, req EvalActorsRequest) (EvalActorsResponse, error)` | Single `pgx.Tx` creating riders (`AVAILABLE`, `capacity`, offset coords, `last_seen_at=NOW()`), restaurants (`is_open=TRUE` + 1 default menu item `29900` paise), and customers. Signs JWTs with `sub = users.id`, returning `riders.id`, `restaurants.id`, and `users.id` (customers) in the exact locked JSON schema. | Pre-computes one random bcrypt hash per batch for speed; defaults `rider_capacity` `0 → 2`; bounds counts to `0..100` and capacity to `1..20`; always serializes empty slices as `[]` (never `null`). |
+| `HandleRegister` / `HandleLogin` / `HandleEvalActors` | `func (s *Service) Handle*(w, r)` | Thin HTTP adapters decoding strict JSON and mapping sentinel errors to standardized HTTP codes. | `HandleEvalActors` is **not registered** on `ServeMux` unless `ENABLE_EVAL_HOOKS=true`. |
+
+#### Package `internal/orders` (M2)
+
+| Function / Method | Signature | Responsibility & SQL / Transaction Logic | Edge Cases |
+| --- | --- | --- | --- |
+| `IsValidStatus` | `func IsValidStatus(status string) bool` | Checks membership in the 8 DB-constrained order states. | Distinguishes unknown input (`400`) from illegal transition (`409`). |
+| `ValidateTransition` | `func ValidateTransition(from, to, role string, viaStatusEndpoint bool) (string, error)` | Looks up `(from, to)` in `allowedTransitions`, checks `viaEndpoint`, checks role allowlist, returns the matching milestone timestamp column name. | Terminal states (`DELIVERED`, `CANCELLED`) have no outgoing map entries; same-state duplicates return `ErrInvalidTransition` (`409`). |
+| `(*Service).ListRestaurants` | `func (s *Service) ListRestaurants(ctx context.Context) ([]Restaurant, error)` | Lists open restaurants (`WHERE is_open = TRUE`). | Returns `[]`, never `null`. |
+| `(*Service).ListMenu` | `func (s *Service) ListMenu(ctx context.Context, restaurantID string) ([]MenuItem, error)` | Verifies restaurant exists (`404`), returns available items (`WHERE restaurant_id = $1 AND is_available = TRUE`). | Hits `idx_menu_items_restaurant_avail`. |
+| `(*Service).CreateRestaurant` | `func (s *Service) CreateRestaurant(ctx context.Context, actorID, role string, req CreateRestaurantRequest) (Restaurant, error)` | Validates name and WGS-84 coordinates; sets `owner_id` from JWT `sub` (only `admin` may override `owner_id`). | Maps FK violation `23503` to `404`. |
+| `(*Service).CreateMenuItem` | `func (s *Service) CreateMenuItem(ctx context.Context, actorID, role, restaurantID string, req CreateMenuItemRequest) (MenuItem, error)` | Validates restaurant ownership (`403` if non-owner/non-admin, `404` if missing) and `price_paise >= 0`, inserts dish. | Defaults `is_available = TRUE` when omitted (`*bool`). |
+| `(*Service).CreateOrder` | `func (s *Service) CreateOrder(ctx context.Context, customerID, idempotencyKey string, req CreateOrderRequest) (CreateOrderResult, error)` | Validates `Idempotency-Key`, normalizes & hashes canonical JSON (`request_hash`), runs fast-path `lookupIdempotency`, executes `createOrderTx`, and handles Postgres `23505` races by rolling back and replaying the winning committed row (or `422` on hash mismatch). | Also clears an expired colliding row if `23505` fires right at TTL expiration and retries once. |
+| `(*Service).createOrderTx` | `func (s *Service) createOrderTx(ctx context.Context, customerID, key, requestHash string, req canonicalOrderPayload) (CreateOrderResult, error)` | Single atomic `pgx.Tx`: checks restaurant open, loads authoritative `menu_items` prices (`WHERE id = ANY($2::uuid[])`), computes `total_paise` server-side with `math.MaxInt64` overflow guards, inserts `orders` (`PENDING_PAYMENT`), `order_items` snapshots, `payments` (`PENDING`), `order_status_history` (`NULL -> PENDING_PAYMENT`), and `idempotency_keys` (`status_code=201`, `response_body`, `expires_at=+24h`). | If `INSERT INTO idempotency_keys` fails with `23505`, `defer tx.Rollback(ctx)` discards the duplicate order, items, payment, and history atomically. |
+| `(*Service).lookupIdempotency` | `func (s *Service) lookupIdempotency(ctx context.Context, key, userID, endpoint, requestHash string) (CreateOrderResult, bool, error)` | Queries unexpired `idempotency_keys` row by `(key, user_id, endpoint)` and compares SHA-256 `request_hash`. | Mismatched `request_hash` returns `ErrIdempotencyKeyReused` (`422`). |
+| `(*Service).TransitionOrderStatus` | `func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orderID string, req TransitionStatusRequest) (Order, error)` | Single `pgx.Tx`: reads order metadata + owner/rider links, verifies ownership **before** transition rules (`403`), validates FSM transition (`409` on illegal/duplicate), locks `riders FOR UPDATE` **before** updating `orders` when releasing a rider (`riders -> orders` lock order), executes conditional `UPDATE ... WHERE id=$2 AND status=$3 AND rider_id IS NOT DISTINCT FROM $4`, decrements `riders.active_orders` (flipping `BUSY -> AVAILABLE` if below capacity), appends `order_status_history`, hydrates items, commits. | Authorizing ownership first prevents unauthorized callers from probing order states. Checking `RowsAffected() == 1` (`pgx.ErrNoRows` on `RETURNING`) closes all race windows. |
+| `applyConditionalStatusUpdate` | `func applyConditionalStatusUpdate(...) (Order, error)` | Uses an explicit `switch` over FSM-owned constant timestamp column names (`placed_at`, `accepted_at`, `ready_at`, `picked_up_at`, `delivered_at`, `cancelled_at`) with `COALESCE(<col>, NOW())`. | Zero dynamic SQL string concatenation from user input. |
+| `(*Service).GetOrder` / `(*Service).GetOrderHistory` | `func (s *Service) GetOrder(...)` / `func (s *Service) GetOrderHistory(...)` | Authorizes customer owner, restaurant owner, assigned rider, or admin (`403` otherwise); returns hydrated order or chronological history (`ORDER BY created_at ASC, id ASC`). | Uses `idx_order_items_order_id` and `idx_order_status_history_order_created`. |
+| `normalizeCreateOrderRequest` / `hashCanonicalRequest` | helpers | Validates UUIDs, coords, non-empty address, non-duplicate items, `quantity > 0`; sorts items by `menu_item_id` before JSON-marshaling and SHA-256 hashing. | Reordered JSON keys/items produce the same `request_hash`, preventing false `422` conflicts on harmless retries. |
+
+#### Package `internal/server`
+
+| Function / Method | Signature | Responsibility & Design Choices | Edge Cases |
+| --- | --- | --- | --- |
+| `statusRecorder` | struct (`WriteHeader`, `Write`, `Flush`, `Unwrap`) | Captures HTTP status code for structured `slog` logging while implementing `http.Flusher` and `Unwrap()`. | `Unwrap()` ensures `http.NewResponseController(w).SetWriteDeadline` works on Day 4 SSE streams! |
+| `requestIDMiddleware` | `func requestIDMiddleware(next http.Handler) http.Handler` | Reuses printable incoming `X-Request-ID` (`<=128` chars) or generates 16-byte `crypto/rand` hex ID, echoes response header, stores in context. | Sanitizes invalid/control chars to prevent log injection. |
+| `loggingMiddleware` | `func loggingMiddleware(next http.Handler) http.Handler` | Wraps `recoverMiddleware` so panicked requests log with `status=500`, `method`, `path`, `duration_ms`, `request_id`. | Structured `slog.Info` output for easy parsing. |
+| `recoverMiddleware` | `func recoverMiddleware(next http.Handler) http.Handler` | Catches panics, logs stack trace via `slog.Error`, emits `500 INTERNAL_ERROR` envelope only if headers haven't been written. | Avoids crashing the process or emitting corrupted double headers. |
+| `NewServer` | `func NewServer(cfg config.Config, db *database.Client) (*http.Server, error)` | Builds `auth.Signer`, `auth.Service`, and `orders.Service` and returns configured `*http.Server` (fails fast if JWT secret invalid). | Replaces hidden panics with explicit error return. |
+| `(*Server).RegisterRoutes` | `func (s *Server) RegisterRoutes() http.Handler` | Wires all Day 2 routes using Go stdlib `ServeMux` method + `{id}` patterns; wraps in `requestID -> logging -> recover -> cors -> mux`. | `POST /api/eval/actors` is omitted completely when `ENABLE_EVAL_HOOKS=false` (`404`). |
+
+---
+
+### Likely Walkthrough Q&A (Day 2)
+
+1. **What happens if two identical `POST /api/orders` requests with the exact same `Idempotency-Key` arrive at the exact same millisecond?**
+   Both pass the fast-path `SELECT` before either commits, and both start a transaction. Inside `createOrderTx`, PostgreSQL's `UNIQUE` index on `(idempotency_key, user_id, endpoint)` lets only the first `INSERT INTO idempotency_keys` succeed; the second blocks until the first commits and then receives `23505 unique_violation`. Because `createOrderTx` has `defer tx.Rollback(ctx)`, the second transaction cleanly discards its tentative `orders`, `order_items`, `payments`, and history rows. Outside the rolled-back tx, it re-reads the committed `idempotency_keys` row and replays the exact `201` response (or returns `422` if `request_hash` differed). Exactly 1 order row ever exists.
+
+2. **Why do we reject client-supplied `total_paise` (and unit prices) on `POST /api/orders`?**
+   Clients are untrusted — an attacker could tamper with the JSON body and send `total_paise: 1` for a ₹500 order. Strict JSON decoding (`DisallowUnknownFields`) rejects unexpected price fields outright, and `createOrderTx` fetches authoritative `price_paise` values directly from `menu_items` inside Postgres, summing `unit_price_paise * quantity` with `int64` overflow checks before inserting `orders`, `order_items` snapshots, and `payments`.
+
+3. **Why is conditional `UPDATE orders SET ... WHERE id = $2 AND status = $3` checking `RowsAffected() == 1` better than read-check-write in Go?**
+   In Go, reading `status == "PLACED"`, checking `if status == "PLACED"`, and then running `UPDATE orders SET status = 'ACCEPTED' WHERE id = $1` has a TOCTOU (time-of-check-to-time-of-use) race: two concurrent requests both observe `PLACED` and both overwrite the row, emitting duplicate `order_status_history` entries and potentially double-triggering side effects. Putting `AND status = $3` in the SQL `WHERE` clause forces PostgreSQL to evaluate the predicate atomically under the row's write lock: the winner sees `RowsAffected() == 1` (`200 OK`), and the loser sees `0` rows (`pgx.ErrNoRows` on `RETURNING`) and returns `409 CONFLICT`.
+
+4. **Why is `POST /api/eval/actors` gated by `ENABLE_EVAL_HOOKS` instead of protected by a hardcoded password or always enabled?**
+   That hook mints live JWTs and inserts `AVAILABLE` riders and open restaurants without authentication so automated evaluation tests can set up scenarios cleanly. If left exposed in production, anyone could create arbitrary accounts and impersonate actors. By gating route *registration* itself behind `ENABLE_EVAL_HOOKS=true`, the route does not even exist in production (`404 Not Found`), leaving zero attack surface.
+
+---
+
+## Day 3 — M3 & M4 (Rider GPS Ingestion, Async Dispatch & Zero Double-Assignment)
+
+### Files Added / Modified
+- **M3 (`internal/riders/`):** `store.go`, `service.go`, `handler.go`, `riders_test.go`
+- **M4 (`internal/dispatch/`):** `queue.go`, `worker.go`, `service.go`, `handler.go`, `integration_test.go` (`//go:build integration`)
+- **Wiring & hooks:** `internal/auth/service.go` (`RiderSeeder`), `internal/orders/service.go` (`DispatchEnqueuer`, `ActiveOrderTracker`, expire pending offers on `READY → CANCELLED`), `internal/server/server.go` (`NewApp`), `internal/server/routes.go`, `cmd/api/main.go` (background worker lifecycle + graceful shutdown)
+- **Redis key alignment:** Standardized heartbeat TTL key name to **`rider:alive:<rider_id>`** (EX 60), superseding Day 2's `rider:hb:<id>` placeholder note.
+- No changes to `migrations/001_init.sql`.
+
+### Redis Key Schema (Hot State & Async Dispatch)
+| Key | Type | TTL | Purpose |
+| --- | --- | --- | --- |
+| `riders:geo` | GEO (Sorted Set) | Managed (`ZREM` on `OFFLINE`) | Spatial index of rider `(lng, lat)` queried via `GEOSEARCH ... ASC` |
+| `rider:alive:<rider_id>` | String (`"1"`) | `60s` | Heartbeat proving the rider pinged recently; expired riders are filtered out via `MGET` |
+| `rider:pos:<rider_id>` | Hash (`lat`, `lng`, `updated_at`, optional `heading`, `speed_mps`) | `120s` | Fast point-in-time coordinate lookup for M5 tracking & ETA |
+| `rider:active_orders:<rider_id>` | Set | Managed (`SADD`/`SREM`) | Active order IDs assigned to a rider so M5 publishes tracking updates without querying Postgres on every 5s ping |
+| `rider:owner:<rider_id>` | String (`user_id`) | `600s` | Ownership cache so steady-state 5s GPS pings perform **zero** Postgres queries |
+| `dispatch:queue` | List | Persistent until popped | FIFO queue (`LPUSH` on `READY`/re-queue, `BRPOP` 2s timeout on worker) |
+| `dispatch:retry` | ZSET (score = Unix ms) | Managed (`ZREM` on promote) | Delayed retry backoff queue when no eligible rider is available |
+
+### Global Lock Ordering (Deadlock Prevention)
+Every multi-table transaction acquires row locks in the **exact same order**:
+> **`riders` → `dispatch_offers` → `orders`**
+
+- **Accept Offer (`dispatch.Service.AcceptOffer`):** locks `riders FOR UPDATE` (Step 1) → conditional `UPDATE dispatch_offers` (Step 2) → conditional `UPDATE orders` (Step 3) → `UPDATE riders` increment `active_orders` (Step 4) → `INSERT order_status_history` (Step 5).
+- **Cancel `READY` Order (`orders.Service.TransitionOrderStatus`):** conditional `UPDATE dispatch_offers` (`PENDING → EXPIRED`) → conditional `UPDATE orders` (`READY → CANCELLED`).
+- **Deliver / Cancel `ASSIGNED` Order (`orders.Service.TransitionOrderStatus`):** locks `riders FOR UPDATE` → conditional `UPDATE orders` → `UPDATE riders` decrement `active_orders` (flipping `BUSY → AVAILABLE` when `< capacity`).
+- **Expiry Reaper (`dispatch.Worker.ReapExpiredOnce`):** locks only `dispatch_offers` using `FOR UPDATE SKIP LOCKED`, so it never blocks or deadlocks against an active accept transaction.
+
+---
+
+### Function-by-Function Reference
+
+#### Package `internal/riders` (M3)
+
+| Function / Method | Signature | Redis / SQL Used & Why | Failure / Rollback Behavior |
+| --- | --- | --- | --- |
+| `AliveKey` / `PosKey` / `ActiveOrdersKey` / `OwnerKey` | `func *(riderID string) string` | Deterministic Redis key constructors eliminating string typos across modules. | Pure string helpers. |
+| `(*RedisLocationStore).SaveLocation` | `func (s *RedisLocationStore) SaveLocation(ctx context.Context, riderID string, ping LocationPing, now time.Time) error` | Single Redis `Pipeline()` executing `GEOADD riders:geo <lng> <lat> <id>` (lon first!), `SET rider:alive:<id> 1 EX 60`, `HSET rider:pos:<id> ...`, `EXPIRE rider:pos:<id> 120`. One network round-trip keeps 5s ping overhead sub-millisecond. | Returns wrapped error if `pipe.Exec` fails; nothing touches Postgres. |
+| `(*RedisLocationStore).SetOffline` | `func (s *RedisLocationStore) SetOffline(ctx context.Context, riderID string) error` | Pipeline executing `ZREM riders:geo`, `DEL rider:alive:<id>`, `DEL rider:pos:<id>`. | Immediately removes rider from dispatch candidates and clears stale position. |
+| `(*RedisLocationStore).NearbyAvailable` | `func (s *RedisLocationStore) NearbyAvailable(ctx context.Context, lat, lng, radiusKm float64, excludeIDs []string) ([]NearbyRider, error)` | Runs `GEOSEARCH ... FROMLONLAT ... BYRADIUS <r> km ASC WITHCOORD WITHDIST`, drops `excludeIDs`, then issues a **single `MGET`** across `rider:alive:<id>` keys (avoiding N `EXISTS` round-trips). | Any rider whose heartbeat key is `nil` (expired) is omitted from the result slice. |
+| `(*RedisLocationStore).AddActiveOrder` / `RemoveActiveOrder` | `func (s *RedisLocationStore) *ActiveOrder(ctx context.Context, riderID, orderID string) error` | `SADD` / `SREM` on `rider:active_orders:<id>`. | Best-effort cache maintenance after Postgres commits. |
+| `(*RedisLocationStore).CacheOwner` / `GetCachedOwner` | `func ...` | `SET rider:owner:<id> <user_id> EX 600` / `GET` (`redis.Nil` treated as cache miss). | Lets `UpdateLocation` authorize ownership with zero DB queries in steady state. |
+| `(*Service).UpdateStatus` | `func (s *Service) UpdateStatus(ctx context.Context, actorID, role, riderID, rawStatus string) (Rider, error)` | Short `pgx.Tx` locking `riders FOR UPDATE`, checking ownership (`owner` or `admin`), blocking `AVAILABLE` if `active_orders >= capacity` (`409`), updating `status`. After commit caches owner and calls `SetOffline` if `OFFLINE`. | Rolls back on `403`/`404`/`409`; returns error if Redis cleanup fails on `OFFLINE`. |
+| `(*Service).UpdateLocation` | `func (s *Service) UpdateLocation(ctx context.Context, actorID, role, riderID string, ping LocationPing) error` | Validates WGS-84 bounds + optional `heading` (`0..360`) + `speed_mps` (`>=0`); resolves ownership via Redis cache (Postgres fallback only on cache miss); writes solely to Redis pipeline; stages latest coord in `sync.Mutex`-guarded `dirtyPos` map. | Never writes to Postgres on the 5s hot path. |
+| `(*Service).SeedActorLocation` | `func (s *Service) SeedActorLocation(ctx context.Context, riderID, userID string, lat, lng float64) error` | Implements `auth.RiderSeeder`: caches owner and saves initial Redis location right after `POST /api/eval/actors` commits. | Best-effort; failures log a warning without rolling back Postgres actors. |
+| `(*Service).StartSnapshotSync` / `FlushSnapshotsOnce` | `func (s *Service) StartSnapshotSync(ctx context.Context, interval time.Duration)` / `FlushSnapshotsOnce(ctx) int` | Every 60s (and once on graceful shutdown), swaps `dirtyPos` under lock and updates `riders.last_lat/last_lng/last_seen_at` where `last_seen_at <= $3`. | Reduces 12 pings/min per rider to at most 1 Postgres write/min without delaying `/location`. |
+| `HandleUpdateStatus` / `HandleUpdateLocation` | `func (s *Service) Handle*(w, r)` | Thin adapters for `PATCH /api/riders/{id}/status` and `POST /api/riders/{id}/location`. | Maps domain sentinels to standardized `httputil` envelopes (`400`/`403`/`404`/`409`). |
+
+#### Package `internal/dispatch` (M4)
+
+| Function / Method | Signature | Redis / SQL & Concurrency Pattern | Failure / Rollback Behavior |
+| --- | --- | --- | --- |
+| `(*RedisQueue).Enqueue` | `func (q *RedisQueue) Enqueue(ctx context.Context, orderID string) error` | `LPUSH dispatch:queue <order_id>` (paired with `BRPOP` gives FIFO order). | Called **after** Postgres `READY` commit (never inline dispatch in HTTP handler). |
+| `(*RedisQueue).Pop` | `func (q *RedisQueue) Pop(ctx context.Context, timeout time.Duration) (string, bool, error)` | `BRPOP dispatch:queue <timeout>` (2s timeout so worker notices `ctx.Done()` quickly). | `redis.Nil`, `context.Canceled`, and `context.DeadlineExceeded` return `("", false, nil)`. |
+| `(*RedisQueue).ScheduleRetry` | `func (q *RedisQueue) ScheduleRetry(ctx context.Context, orderID string, delay time.Duration) error` | `ZADD dispatch:retry <nowMs+delayMs> <order_id>` for backoff when no rider is free. | Prevents busy-looping or silently dropping `READY` orders. |
+| `(*RedisQueue).PromoteDueRetries` | `func (q *RedisQueue) PromoteDueRetries(ctx context.Context, now time.Time, limit int64) (int, error)` | `ZRANGEBYSCORE -inf <nowMs> LIMIT 0 <limit>`, calls `ZREM` per item and `LPUSH`es **only if `ZREM == 1`**. | Safe across multiple worker goroutines/instances without needing Lua scripts. |
+| `(*Worker).StartWorker` | `func (w *Worker) StartWorker(ctx context.Context)` | Loops promoting due retries, popping `dispatch:queue` with 2s timeout, and calling `DispatchOnce`. | On transient error, schedules retry with 5s backoff instead of dropping the order; exits cleanly on `ctx.Done()`. |
+| `(*Worker).DispatchOnce` | `func (w *Worker) DispatchOnce(ctx context.Context, orderID string) error` | Checks `orders.status == 'READY'` & `rider_id IS NULL`, skips if unexpired `PENDING` offer exists, loads excluded `REJECTED`/`EXPIRED` riders, searches `3km → 7km → 15km` via `NearbyAvailable` + Postgres `AVAILABLE AND active_orders < capacity`, creates offer or schedules 5s retry. | Idempotent on duplicate queue deliveries. |
+| `(*Worker).createOffer` | `func (w *Worker) createOffer(ctx context.Context, orderID, riderID string) error` | Short `pgx.Tx` re-checking `orders`, computing `COALESCE(MAX(attempt_number),0)+1`, inserting `dispatch_offers` using Postgres's own clock (`NOW() + ($4 * INTERVAL '1 second')`). | Postgres `23505` on partial unique `uq_dispatch_offers_one_pending_per_order` or `(order_id, attempt_number)` rolls back and returns `nil`. |
+| `(*Worker).StartReaper` / `ReapExpiredOnce` | `func (w *Worker) ReapExpiredOnce(ctx context.Context) (int, error)` | Ticker (`1s`): runs `SELECT id, order_id ... WHERE status='PENDING' AND expires_at <= NOW() FOR UPDATE SKIP LOCKED LIMIT 50`, updates to `EXPIRED`, commits, then re-queues unique `order_id`s onto `dispatch:queue`. | `SKIP LOCKED` skips rows locked by in-flight accept transactions — zero blocking or deadlock. |
+| `(*Service).ListRiderOffers` | `func (s *Service) ListRiderOffers(ctx context.Context, actorID, role, riderID string) ([]OfferView, error)` | Verifies rider ownership (`403`/`404`), joins `dispatch_offers` + `orders` + `restaurants` filtered to unexpired `PENDING` rows. | Returns `[]` (never `null`) with exact required `offer_id`, `order_id` keys plus backwards-compatible coords. |
+| `(*Service).RejectOffer` | `func (s *Service) RejectOffer(ctx context.Context, actorID, riderID, offerID string) (string, error)` | Verifies ownership, executes conditional `UPDATE ... SET status='REJECTED' WHERE status='PENDING' AND expires_at > NOW() RETURNING order_id`, immediately re-queues `order_id`. | `pgx.ErrNoRows` returns `409 OFFER_EXPIRED_OR_CLAIMED`. |
+| `(*Service).AcceptOffer` | `func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID string) (AcceptResult, error)` | Atomic 5-step `pgx.Tx` in lock order **`riders → dispatch_offers → orders`**: (1) `SELECT ... FROM riders FOR UPDATE` (check owner, `AVAILABLE`, `active_orders < capacity`); (2) conditional `UPDATE dispatch_offers` (`RowsAffected()==1`); (3) conditional `UPDATE orders` (`RowsAffected()==1`); (4) increment `riders.active_orders` and flip to `BUSY` if `>= capacity`; (5) insert `order_status_history`. Updates Redis `rider:active_orders` after commit. | Any failed check returns `409` (`RIDER_UNAVAILABLE_OR_FULL`, `OFFER_EXPIRED_OR_CLAIMED`, or `ORDER_ALREADY_ASSIGNED`) and `defer tx.Rollback(ctx)` reverts all earlier steps atomically. |
+
+---
+
+### Likely Walkthrough Q&A (Day 3)
+
+1. **How is zero double-assignment (Invariant 1) guaranteed under 20+ concurrent requests?**
+   Defense-in-depth across three independent layers: (a) `AcceptOffer` executes a single PostgreSQL transaction locking `riders → dispatch_offers → orders`; Step 2 (`UPDATE dispatch_offers ... WHERE status = 'PENDING' AND expires_at > NOW()`) and Step 3 (`UPDATE orders ... WHERE status = 'READY' AND rider_id IS NULL`) both require `RowsAffected() == 1` — otherwise the entire transaction rolls back with `409`. (b) Even if two buggy workers raced on offer creation, the partial unique index `uq_dispatch_offers_one_pending_per_order` permits only one `PENDING` offer per order. (c) `uq_dispatch_offers_one_accepted_per_order` makes it physically impossible for PostgreSQL to commit two `ACCEPTED` offers for the same order.
+
+2. **What happens if a rider hits `accept` at second 31 (after the 30-second timeout)?**
+   Step 2 checks `AND expires_at > NOW()` using PostgreSQL's clock — not just whether the reaper has flipped the status yet! So even before the reaper ticks, the late accept gets `RowsAffected() == 0`, rolls back, and returns `409 OFFER_EXPIRED_OR_CLAIMED`. On its next 1-second sweep, the reaper marks that offer `EXPIRED` and pushes `order_id` back onto `dispatch:queue`, where the worker excludes the timed-out rider and offers the order to the next nearest available rider.
+
+3. **Why does the expiry reaper use `SELECT ... FOR UPDATE SKIP LOCKED` instead of plain `FOR UPDATE`?**
+   If a rider is in the middle of accepting an offer right as `expires_at` passes, that offer row is already locked by the accept transaction. Plain `FOR UPDATE` would block the entire reaper batch waiting on that row (and risk lock-order inversion deadlocks if the accept holds `riders` first). `SKIP LOCKED` tells PostgreSQL to immediately skip any locked row and reap all other expired offers in the batch; if the accept ends up rolling back, the next 1-second sweep picks up that skipped row cleanly.
+
+4. **Why do 5-second rider GPS pings hit Redis instead of PostgreSQL?**
+   For 1,500 active peak-hour riders pinging every 5 seconds, Postgres would absorb ~300 `UPDATE` writes/sec (~26M dead tuples/day, index bloat, WAL churn, autovacuum pressure) plus slow spatial scans, and we'd still hit Postgres for ownership checks unless cached. Pipelining `GEOADD` + `SET EX 60` + `HSET` into Redis updates in-memory in place with zero dead tuples, expires stale riders automatically via TTL, answers `GEOSEARCH` in sub-millisecond time, and batches coarse `last_lat`/`last_lng`/`last_seen_at` snapshots to Postgres at most once every 60 seconds.
+
+5. **What happens if the API process crashes right after `orders` commits `READY` but before Redis `LPUSH dispatch:queue` executes?**
+   Because `LPUSH` runs right after `tx.Commit(ctx)` (two separate systems — no 2PC between Postgres and Redis), a crash or Redis outage in that millisecond window leaves the order committed as `READY` with `rider_id IS NULL` and absent from `dispatch:queue`. Our current code logs that failure loudly and avoids rolling back/faking a `500` on an already-committed order. In production hardening, you solve this cleanly with the **Transactional Outbox** pattern: inside the same Postgres transaction that sets `status = 'READY'`, insert a row into an `outbox_events` table; a background relay goroutine polls unsent outbox rows (`FOR UPDATE SKIP LOCKED`), `LPUSH`es them to Redis, and marks them published (guaranteed at-least-once delivery, safe because `DispatchOnce` is idempotent).

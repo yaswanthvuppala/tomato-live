@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -35,14 +36,36 @@ var (
 	ErrIdempotencyKeyReused = errors.New("idempotency key reused with a different request payload")
 )
 
+// DispatchEnqueuer pushes newly READY orders onto the async dispatch queue after commit.
+type DispatchEnqueuer interface {
+	Enqueue(ctx context.Context, orderID string) error
+}
+
+// ActiveOrderTracker updates the rider's cached active_orders Redis set on order completion/cancellation.
+type ActiveOrderTracker interface {
+	RemoveActiveOrder(ctx context.Context, riderID, orderID string) error
+}
+
 // Service implements M2 catalog, idempotent order creation, FSM transitions, and order reads.
 type Service struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	enqueuer DispatchEnqueuer
+	tracker  ActiveOrderTracker
 }
 
 // NewService constructs an orders Service backed by PostgreSQL.
 func NewService(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+// SetDispatchEnqueuer attaches the async dispatch queue hook called after READY commits.
+func (s *Service) SetDispatchEnqueuer(enqueuer DispatchEnqueuer) {
+	s.enqueuer = enqueuer
+}
+
+// SetActiveOrderTracker attaches the Redis active_orders cache cleanup hook called after rider release commits.
+func (s *Service) SetActiveOrderTracker(tracker ActiveOrderTracker) {
+	s.tracker = tracker
 }
 
 // Restaurant represents a row from restaurants.
@@ -597,6 +620,19 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		}
 	}
 
+	// Lock order: riders -> dispatch_offers -> orders.
+	// Expire any PENDING offer before updating orders when cancelling a READY order.
+	if meta.status == StatusReady && toStatus == StatusCancelled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE dispatch_offers
+			SET status = 'EXPIRED', responded_at = NOW()
+			WHERE order_id = $1 AND status = 'PENDING'`,
+			orderID,
+		); err != nil {
+			return Order{}, fmt.Errorf("expire pending dispatch offers on cancel: %w", err)
+		}
+	}
+
 	order, err := applyConditionalStatusUpdate(ctx, tx, orderID, meta.status, toStatus, timestampCol, meta.riderID)
 	if err != nil {
 		return Order{}, err
@@ -622,9 +658,6 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		}
 	}
 
-	// Note: Day 4 (M4) will also expire any PENDING dispatch_offers here when cancelling a READY order
-	// following the global lock order: riders -> dispatch_offers -> orders.
-
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO order_status_history (order_id, from_status, to_status, actor_id, actor_role, reason)
 		VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -641,6 +674,23 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 
 	if err := tx.Commit(ctx); err != nil {
 		return Order{}, fmt.Errorf("commit status transition tx: %w", err)
+	}
+
+	// Never run dispatch inside the HTTP handler: enqueue only AFTER the READY commit succeeds.
+	if toStatus == StatusReady && s.enqueuer != nil {
+		enqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := s.enqueuer.Enqueue(enqCtx, orderID); err != nil {
+			slog.Error("failed to enqueue READY order for dispatch", "order_id", orderID, "error", err)
+		}
+		cancel()
+	}
+
+	if releaseRider && s.tracker != nil {
+		trackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := s.tracker.RemoveActiveOrder(trackCtx, *meta.riderID, orderID); err != nil {
+			slog.Warn("failed to remove active order from redis cache", "rider_id", *meta.riderID, "order_id", orderID, "error", err)
+		}
+		cancel()
 	}
 	return order, nil
 }
