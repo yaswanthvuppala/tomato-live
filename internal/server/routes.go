@@ -1,13 +1,15 @@
 package server
 
 import (
-	"encoding/json"
-	"log"
 	"net/http"
 
+	"tomato-live/internal/auth"
 	"tomato-live/internal/database"
+	"tomato-live/internal/httputil"
 )
 
+// RegisterRoutes wires all HTTP endpoints and wraps the mux in the global middleware stack:
+// requestID -> logging -> recover -> cors -> mux.
 func (s *Server) RegisterRoutes() http.Handler {
 	mux := http.NewServeMux()
 
@@ -15,14 +17,65 @@ func (s *Server) RegisterRoutes() http.Handler {
 	mux.HandleFunc("GET /{$}", s.HelloWorldHandler)
 	mux.HandleFunc("GET /health", s.healthHandler)
 
-	return s.corsMiddleware(mux)
+	if s.authSvc != nil && s.jwtSigner != nil {
+		mux.HandleFunc("POST /api/auth/register", s.authSvc.HandleRegister)
+		mux.HandleFunc("POST /api/auth/login", s.authSvc.HandleLogin)
+
+		if s.cfg.EnableEvalHooks {
+			mux.HandleFunc("POST /api/eval/actors", s.authSvc.HandleEvalActors)
+		}
+	}
+
+	if s.ordersSvc != nil && s.jwtSigner != nil {
+		// Public catalog reads
+		mux.HandleFunc("GET /api/restaurants", s.ordersSvc.HandleListRestaurants)
+		mux.HandleFunc("GET /api/restaurants/{id}/menu", s.ordersSvc.HandleListMenu)
+
+		// Restaurant / admin catalog writes
+		mux.Handle("POST /api/restaurants",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRestaurant, auth.RoleAdmin)(
+					http.HandlerFunc(s.ordersSvc.HandleCreateRestaurant),
+				),
+			),
+		)
+		mux.Handle("POST /api/restaurants/{id}/menu",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleRestaurant, auth.RoleAdmin)(
+					http.HandlerFunc(s.ordersSvc.HandleCreateMenuItem),
+				),
+			),
+		)
+
+		// Order lifecycle & reads
+		mux.Handle("POST /api/orders",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleCustomer)(
+					http.HandlerFunc(s.ordersSvc.HandleCreateOrder),
+				),
+			),
+		)
+		mux.Handle("POST /api/orders/{id}/status",
+			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.ordersSvc.HandleTransitionStatus)),
+		)
+		mux.Handle("GET /api/orders/{id}",
+			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.ordersSvc.HandleGetOrder)),
+		)
+		mux.Handle("GET /api/orders/{id}/history",
+			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.ordersSvc.HandleGetOrderHistory)),
+		)
+	}
+
+	// logging wraps recover so recovered panics are logged with status 500.
+	return requestIDMiddleware(loggingMiddleware(recoverMiddleware(s.corsMiddleware(mux))))
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
-		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Signature")
+		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Signature, X-Request-ID")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, X-Idempotent-Replay")
 		w.Header().Set("Access-Control-Allow-Credentials", "false")
 
 		if r.Method == http.MethodOptions {
@@ -35,12 +88,12 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) HelloWorldHandler(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"message": "Hello World"})
+	httputil.WriteJSON(w, http.StatusOK, map[string]string{"message": "Hello World"})
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
 	if s.db == nil {
-		writeJSON(w, http.StatusServiceUnavailable, database.HealthStatus{
+		httputil.WriteJSON(w, http.StatusServiceUnavailable, database.HealthStatus{
 			Status:   "down",
 			Postgres: database.PostgresHealth{Status: "down", Error: "database client is not initialized"},
 			Redis:    database.RedisHealth{Status: "down", Error: "redis client is not initialized"},
@@ -53,18 +106,5 @@ func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
 	if status.Status != "up" {
 		code = http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, status)
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		http.Error(w, "Failed to marshal response", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if _, err := w.Write(data); err != nil {
-		log.Printf("Failed to write response: %v", err)
-	}
+	httputil.WriteJSON(w, code, status)
 }

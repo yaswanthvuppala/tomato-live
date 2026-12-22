@@ -50,7 +50,10 @@ func run() error {
 		}
 	}()
 
-	apiServer := server.NewServer(cfg, db)
+	apiServer, err := server.NewServer(cfg, db)
+	if err != nil {
+		return fmt.Errorf("create http server: %w", err)
+	}
 	errCh := make(chan error, 1)
 
 	go func() {
