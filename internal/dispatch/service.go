@@ -47,11 +47,17 @@ type AcceptResult struct {
 	RiderStatus  string `json:"rider_status"`
 }
 
+// StatusEventPublisher broadcasts order assignment transitions to M5 live tracking.
+type StatusEventPublisher interface {
+	PublishStatusEvent(ctx context.Context, orderID, status string, riderID *string, updatedAt time.Time) error
+}
+
 // Service implements rider-facing offer listing, rejection, and atomic acceptance.
 type Service struct {
 	pool      *pgxpool.Pool
 	locations riders.LocationStore
 	queue     Enqueuer
+	statusPub StatusEventPublisher
 }
 
 // NewService constructs a dispatch Service.
@@ -61,6 +67,11 @@ func NewService(pool *pgxpool.Pool, locations riders.LocationStore, queue Enqueu
 		locations: locations,
 		queue:     queue,
 	}
+}
+
+// SetStatusEventPublisher attaches the M5 status publisher called after offer acceptance commits.
+func (s *Service) SetStatusEventPublisher(pub StatusEventPublisher) {
+	s.statusPub = pub
 }
 
 // ListRiderOffers returns active PENDING, unexpired offers for riderID joined with pickup/drop coords.
@@ -250,6 +261,15 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 		trackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := s.locations.AddActiveOrder(trackCtx, riderID, orderID); err != nil {
 			slog.Warn("failed to update rider active_orders cache in redis", "rider_id", riderID, "order_id", orderID, "error", err)
+		}
+		cancel()
+	}
+
+	if s.statusPub != nil {
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		rid := riderID
+		if err := s.statusPub.PublishStatusEvent(pubCtx, orderID, "ASSIGNED", &rid, time.Now().UTC()); err != nil {
+			slog.Warn("failed to publish ASSIGNED tracking event", "order_id", orderID, "error", err)
 		}
 		cancel()
 	}

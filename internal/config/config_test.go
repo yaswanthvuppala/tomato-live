@@ -110,6 +110,9 @@ func TestLoadInvalidValues(t *testing.T) {
 		{"negative lifetime", "DB_MAX_CONN_LIFETIME", "-5s", "DB_MAX_CONN_LIFETIME"},
 		{"bad idle duration", "DB_MAX_CONN_IDLE_TIME", "forever", "DB_MAX_CONN_IDLE_TIME"},
 		{"zero health period", "DB_HEALTH_CHECK_PERIOD", "0s", "DB_HEALTH_CHECK_PERIOD"},
+		{"zero avg speed", "AVG_SPEED_KMH", "0", "AVG_SPEED_KMH"},
+		{"negative avg speed", "AVG_SPEED_KMH", "-12", "AVG_SPEED_KMH"},
+		{"invalid avg speed", "AVG_SPEED_KMH", "fast", "AVG_SPEED_KMH"},
 	}
 
 	for _, tc := range tests {

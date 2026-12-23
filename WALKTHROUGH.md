@@ -271,3 +271,97 @@ Every multi-table transaction acquires row locks in the **exact same order**:
 
 5. **What happens if the API process crashes right after `orders` commits `READY` but before Redis `LPUSH dispatch:queue` executes?**
    Because `LPUSH` runs right after `tx.Commit(ctx)` (two separate systems — no 2PC between Postgres and Redis), a crash or Redis outage in that millisecond window leaves the order committed as `READY` with `rider_id IS NULL` and absent from `dispatch:queue`. Our current code logs that failure loudly and avoids rolling back/faking a `500` on an already-committed order. In production hardening, you solve this cleanly with the **Transactional Outbox** pattern: inside the same Postgres transaction that sets `status = 'READY'`, insert a row into an `outbox_events` table; a background relay goroutine polls unsent outbox rows (`FOR UPDATE SKIP LOCKED`), `LPUSH`es them to Redis, and marks them published (guaranteed at-least-once delivery, safe because `DispatchOnce` is idempotent).
+
+---
+
+## Day 4 — M5 & M6 (Realtime SSE Tracking & ETA, Signed Payment Webhooks)
+
+### Files Added / Modified
+- **Config:** `internal/config/config.go`, `internal/config/config_test.go`, `.env.example` (added `AVG_SPEED_KMH`, default `22.0`)
+- **M5 (`internal/tracking/`):** `eta.go`, `service.go`, `handler.go`, `eta_test.go`, `integration_test.go` (`//go:build integration`)
+- **M6 (`internal/payments/`):** `webhook.go`, `handler.go`, `webhook_test.go`, `integration_test.go` (`//go:build integration`)
+- **Cross-module wiring:** `internal/riders/store.go` (clear `rider:active_orders_warm:<id>` on `AddActiveOrder`/`RemoveActiveOrder`), `internal/riders/service.go` (`TrackingPublisher` hook on `UpdateLocation`), `internal/orders/service.go` (`StatusEventPublisher` hook on `TransitionOrderStatus`), `internal/dispatch/service.go` (`StatusEventPublisher` hook on `AcceptOffer`), `internal/server/server.go`, `internal/server/routes.go`
+- **Docs:** `Schema.md` (standardized `order:track:<order_id>`, `rider:alive:<rider_id>`, and exact `int64` minor-unit `data.amount` webhook contract)
+- No changes to `migrations/001_init.sql`.
+
+---
+
+### Function-by-Function Reference
+
+#### Package `internal/tracking` (M5)
+
+| Function / Method | Signature | Design Rationale & Backend Pattern |
+| --- | --- | --- |
+| `HaversineDistanceKm` | `func HaversineDistanceKm(lat1, lng1, lat2, lng2 float64) float64` | Pure-Go great-circle distance (`R = 6371.0 km`), clamping `a` to `[0, 1]` before `math.Sqrt` so floating-point rounding at antipodal points never produces `NaN`. |
+| `ComputeETASeconds` | `func ComputeETASeconds(distanceKm, avgSpeedKmh float64) int` | Returns `0` for non-positive distances, defaults speed to `22 km/h` if `<= 0`, and rounds up (`math.Ceil`) to whole seconds. |
+| `Channel` / `ActiveOrdersWarmKey` | `func *(id string) string` | Standardizes Redis Pub/Sub channel `order:track:<order_id>` and 30s idle sentinel `rider:active_orders_warm:<rider_id>`. |
+| `(*Service).PublishRiderLocation` | `func (s *Service) PublishRiderLocation(ctx, riderID, lat, lng, updatedAt) error` | Called after `SaveLocation` on `POST /api/riders/{id}/location`. Reads `SMEMBERS rider:active_orders:<id>` (falling back to Postgres only on cold miss — idle riders stay cached via `warm` key!), computes distance + ETA to restaurant (`ASSIGNED`) or delivery point (`PICKED_UP`), and `PUBLISH`es JSON to `order:track:<order_id>`. |
+| `(*Service).PublishStatusEvent` | `func (s *Service) PublishStatusEvent(ctx, orderID, status, riderID, updatedAt) error` | Broadcasts status transitions (`ACCEPTED`, `READY`, `ASSIGNED`, `PICKED_UP`, `DELIVERED`, `CANCELLED`). Enriches `ASSIGNED`/`PICKED_UP` with latest rider coords (`HGETALL rider:pos:<id>` or Postgres fallback). |
+| `(*Service).Subscribe` | `func (s *Service) Subscribe(ctx, orderID) (*redis.PubSub, error)` | Subscribes to `order:track:<order_id>` and awaits `Receive(ctx)` *before* snapshot read so no event published mid-read is dropped. |
+| `(*Service).AuthorizeAndSnapshot` | `func (s *Service) AuthorizeAndSnapshot(ctx, actorID, role, orderID) (TrackingEvent, error)` | Authorizes customer owner, restaurant owner, assigned rider, or admin (`404`/`403` before SSE headers are written). Reads latest coords from `HGETALL rider:pos:<id>` (Postgres `last_lat/last_lng` fallback) and computes ETA. |
+| `(*Service).HandleTrackOrder` | `func (s *Service) HandleTrackOrder(w, r)` | Checks `http.Flusher`, clears global `WriteTimeout` via `http.NewResponseController(w).SetWriteDeadline(time.Time{})` (works through `loggingMiddleware` thanks to `statusRecorder.Unwrap()`), emits SSE headers + `event: snapshot` + live `event: update` + `: keepalive` every 15s, and cleans up `pubsub.Close()` + `ticker.Stop()` on `r.Context().Done()` so no goroutines leak. |
+
+**Why Redis Pub/Sub beats an in-memory map of Go channels:** An in-memory `map[orderID][]chan` breaks the moment you run 2+ API replicas behind a load balancer (a rider ping hitting Replica A would never reach a customer connected to Replica B). Redis Pub/Sub fans out across every replica seamlessly while keeping SSE handlers completely stateless.
+
+#### Package `internal/payments` (M6)
+
+| Function / Method | Signature | Security & Transaction Rationale |
+| --- | --- | --- |
+| `ParseAndVerifySignature` | `func ParseAndVerifySignature(header string, rawBody []byte, secret string, now time.Time) (time.Time, error)` | Strictly parses `t=<unix>,v1=<hex>`, rejects timestamps older than `300s` or `>60s` in the future (`401 SIGNATURE_EXPIRED`), computes HMAC-SHA256 over `"<t>.<rawBody>"`, and compares decoded digests with constant-time **`hmac.Equal`** (never `==`, which leaks prefix match timing). |
+| `(*Service).ProcessWebhook` | `func (s *Service) ProcessWebhook(ctx, rawBody, sigHeader) (WebhookResult, error)` | Verifies signature on exact `rawBody` **before** unmarshaling JSON; validates `id`, `type`, `data.order_id`, and `data.amount >= 0`; inside one `pgx.Tx`: (1) `INSERT INTO processed_webhooks ... ON CONFLICT (event_id) DO NOTHING RETURNING event_id` (`200 duplicate_ignored` on replay); (2) `SELECT ... FROM orders FOR UPDATE` + exact `int64` `data.amount == orders.total_paise` (`422 AMOUNT_MISMATCH` rolls back cleanly); (3) `payment.succeeded` upserts `payments` as `SUCCEEDED`, conditionally updates `PENDING_PAYMENT\|PLACED → ACCEPTED` checking `RowsAffected() == 1`, inserts `order_status_history` (`actor_role='system'`), publishes `ACCEPTED` after commit; (4) `payment.failed` upserts `FAILED` and keeps order out of `ACCEPTED`. |
+| `(*Service).HandleWebhook` | `func (s *Service) HandleWebhook(w, r)` | Registered at locked path `POST /api/payments/webhook` with **no JWT middleware**. Reads exact bytes via `io.ReadAll(http.MaxBytesReader(w, r.Body, MaxWebhookBytes))` before any JSON parsing (never `json.NewDecoder` on the body stream). |
+
+---
+
+### How to Test `POST /api/payments/webhook` Manually
+
+#### Bash / Git Bash (`curl` + `openssl`)
+```bash
+SECRET="whsec_aiopen_r2_test"
+ORDER_ID="<YOUR_ORDER_ID>"
+AMOUNT_PAISE=59800   # must match orders.total_paise exactly (integer paise)
+TS=$(date +%s)
+BODY="{\"id\":\"evt_manual_${TS}\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"${ORDER_ID}\",\"amount\":${AMOUNT_PAISE}}}"
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | awk '{print $2}')
+
+curl -i -X POST "http://localhost:8081/api/payments/webhook" \
+  -H "Content-Type: application/json" \
+  -H "X-Signature: t=${TS},v1=${SIG}" \
+  --data-raw "$BODY"
+```
+
+#### Windows PowerShell
+```powershell
+$secret = "whsec_aiopen_r2_test"
+$orderId = "<YOUR_ORDER_ID>"
+$amountPaise = 59800
+$ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$body = "{`"id`":`"evt_manual_$ts`",`"type`":`"payment.succeeded`",`"data`":{`"order_id`":`"$orderId`",`"amount`":$amountPaise}}"
+$hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($secret))
+$sigBytes = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$ts.$body"))
+$sig = ($sigBytes | ForEach-Object { $_.ToString("x2") }) -join ""
+
+Invoke-RestMethod -Method Post -Uri "http://localhost:8081/api/payments/webhook" `
+  -ContentType "application/json" `
+  -Headers @{ "X-Signature" = "t=$ts,v1=$sig" } `
+  -Body $body
+```
+
+*(Note: Re-sending the exact same command returns `{"status":"duplicate_ignored"}` with HTTP `200` and zero duplicate mutations. Changing even a single space in `$body` without recomputing `$sig` returns HTTP `401`.)*
+
+---
+
+### Likely Walkthrough Q&A (Day 4)
+
+1. **Why choose Server-Sent Events (SSE) instead of WebSockets for customer order tracking?**
+   Live delivery tracking is strictly **server → client** one-way streaming (customers watch the rider; they don't stream telemetry back). SSE runs over standard HTTP/1.1+ with zero upgrade handshake, native browser `EventSource` auto-reconnect, plain middleware compatibility, and simple proxy headers (`X-Accel-Buffering: no`)—whereas WebSockets add bidirectional framing, custom ping/pong heartbeats, and sticky-connection complexity we don't need.
+
+2. **Why does HMAC verification break if you unmarshal JSON and re-marshal it before checking the signature?**
+   JSON is not canonical on the wire: `{"a":1, "b":2}` and `{"b":2,"a":1}` decode to the same struct, yet differ at the byte level. HMAC-SHA256 is cryptographically sensitive to even 1 changed bit (whitespace, key order, `100` vs `100.0`). Reading the raw HTTP body bytes once (`io.ReadAll`) and hashing `"<t>.<rawBody>"` guarantees we verify the exact bytes the sender signed.
+
+3. **What is the difference between a replay attack and duplicate webhook delivery, and how do we defend against both?**
+   - A **replay attack** is an attacker capturing a valid signed request and resending it later. Our timestamp freshness check (`-60s` future .. `+300s` old) signed inside `"<t>.<rawBody>"` prevents old payloads from passing signature verification, and changing `t` invalidates the HMAC.
+   - A **duplicate delivery** is a legitimate provider retrying the same event inside that 5-minute window (e.g., after a network timeout). Our `processed_webhooks` primary-key dedup (`INSERT ... ON CONFLICT (event_id) DO NOTHING`) ensures the event mutates `payments` and `orders` at most once.
+
+4. **Why is Haversine ETA approximate compared to a road-routing engine?**
+   Haversine computes straight-line ("as the crow flies") great-circle distance over a sphere divided by a constant city speed (`22 km/h`). It ignores one-way streets, river bridges, flyovers, turn delays, and live traffic congestion—so it is fast, free, and deterministic for our MVP, while production systems keep Redis `GEOSEARCH` for coarse filtering and call a road-routing engine (e.g., OSRM/Valhalla/Google Directions) for road-network ETAs.

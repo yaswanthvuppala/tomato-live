@@ -51,11 +51,17 @@ type posSnapshot struct {
 	seenAt time.Time
 }
 
+// TrackingPublisher fans out live rider location pings to M5 Redis Pub/Sub channels.
+type TrackingPublisher interface {
+	PublishRiderLocation(ctx context.Context, riderID string, lat, lng float64, updatedAt time.Time) error
+}
+
 // Service implements M3 rider status management, high-frequency Redis GPS ingestion,
 // and periodic coarse snapshot flushing to PostgreSQL.
 type Service struct {
-	pool  *pgxpool.Pool
-	store LocationStore
+	pool        *pgxpool.Pool
+	store       LocationStore
+	trackingPub TrackingPublisher
 
 	mu       sync.Mutex
 	dirtyPos map[string]posSnapshot
@@ -70,6 +76,11 @@ func NewService(pool *pgxpool.Pool, store LocationStore) *Service {
 		dirtyPos: make(map[string]posSnapshot),
 		now:      time.Now,
 	}
+}
+
+// SetTrackingPublisher attaches the M5 live tracking fan-out publisher called after each ping.
+func (s *Service) SetTrackingPublisher(pub TrackingPublisher) {
+	s.trackingPub = pub
 }
 
 // IsValidStatus reports whether status matches riders.status CHECK.
@@ -182,6 +193,15 @@ func (s *Service) UpdateLocation(ctx context.Context, actorID, role, riderID str
 	s.mu.Lock()
 	s.dirtyPos[riderID] = posSnapshot{lat: ping.Lat, lng: ping.Lng, seenAt: now}
 	s.mu.Unlock()
+
+	// Publish live position + ETA to any active ASSIGNED/PICKED_UP orders watching SSE.
+	if s.trackingPub != nil {
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := s.trackingPub.PublishRiderLocation(pubCtx, riderID, ping.Lat, ping.Lng, now); err != nil {
+			slog.Warn("failed to publish rider location update", "rider_id", riderID, "error", err)
+		}
+		cancel()
+	}
 	return nil
 }
 

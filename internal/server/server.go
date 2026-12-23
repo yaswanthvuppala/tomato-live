@@ -14,7 +14,9 @@ import (
 	"tomato-live/internal/database"
 	"tomato-live/internal/dispatch"
 	"tomato-live/internal/orders"
+	"tomato-live/internal/payments"
 	"tomato-live/internal/riders"
+	"tomato-live/internal/tracking"
 )
 
 type healthChecker interface {
@@ -28,6 +30,8 @@ type App struct {
 	DispatchWorker *dispatch.Worker
 	DispatchQueue  *dispatch.RedisQueue
 	LocationStore  riders.LocationStore
+	TrackingSvc    *tracking.Service
+	PaymentsSvc    *payments.Service
 }
 
 // Server owns HTTP routing and domain service handles for Tomato Live.
@@ -39,6 +43,8 @@ type Server struct {
 	ordersSvc   *orders.Service
 	ridersSvc   *riders.Service
 	dispatchSvc *dispatch.Service
+	trackingSvc *tracking.Service
+	paymentsSvc *payments.Service
 }
 
 // NewApp wires all domain services, cross-module hooks, HTTP routes, and background workers.
@@ -61,10 +67,12 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 	var locStore riders.LocationStore
 	var queue *dispatch.RedisQueue
 	var dispatchWorker *dispatch.Worker
+	var trackingSvc *tracking.Service
 	if rdb != nil {
 		locStore = riders.NewRedisLocationStore(rdb)
 		queue = dispatch.NewRedisQueue(rdb)
 		dispatchWorker = dispatch.NewWorker(pool, locStore, queue, dispatch.DefaultWorkerConfig())
+		trackingSvc = tracking.NewService(pool, rdb, cfg.AvgSpeedKmh)
 	}
 
 	ridersSvc := riders.NewService(pool, locStore)
@@ -77,6 +85,18 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		authSvc.SetRiderSeeder(ridersSvc)
 		ordersSvc.SetActiveOrderTracker(ridersSvc)
 	}
+	if trackingSvc != nil {
+		ridersSvc.SetTrackingPublisher(trackingSvc)
+		ordersSvc.SetStatusEventPublisher(trackingSvc)
+		if dispatchSvc != nil {
+			dispatchSvc.SetStatusEventPublisher(trackingSvc)
+		}
+	}
+
+	var paymentsSvc *payments.Service
+	if pool != nil {
+		paymentsSvc = payments.NewService(pool, cfg.WebhookSecret, trackingSvc)
+	}
 
 	s := &Server{
 		cfg:         cfg,
@@ -86,6 +106,8 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		ordersSvc:   ordersSvc,
 		ridersSvc:   ridersSvc,
 		dispatchSvc: dispatchSvc,
+		trackingSvc: trackingSvc,
+		paymentsSvc: paymentsSvc,
 	}
 
 	httpServer := &http.Server{
@@ -103,12 +125,14 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		DispatchWorker: dispatchWorker,
 		DispatchQueue:  queue,
 		LocationStore:  locStore,
+		TrackingSvc:    trackingSvc,
+		PaymentsSvc:    paymentsSvc,
 	}, nil
 }
 
 // NewServer constructs an *http.Server with explicit timeouts, domain services, and middleware.
-// Long-lived SSE endpoints (Day 4: GET /api/orders/{id}/track) clear WriteTimeout
-// per request via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
+// Long-lived SSE endpoints (GET /api/orders/{id}/track) clear WriteTimeout per request
+// via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
 func NewServer(cfg config.Config, db *database.Client) (*http.Server, error) {
 	app, err := NewApp(cfg, db)
 	if err != nil {

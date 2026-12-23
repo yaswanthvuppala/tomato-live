@@ -176,17 +176,25 @@ func (s *RedisLocationStore) NearbyAvailable(ctx context.Context, lat, lng, radi
 	return result, nil
 }
 
-// AddActiveOrder records an active order_id in the rider's Redis set for M5 tracking fan-out.
+// AddActiveOrder records an active order_id in the rider's Redis set for M5 tracking fan-out
+// and clears the idle warm sentinel so tracking immediately sees the new assignment.
 func (s *RedisLocationStore) AddActiveOrder(ctx context.Context, riderID, orderID string) error {
-	if err := s.rdb.SAdd(ctx, ActiveOrdersKey(riderID), orderID).Err(); err != nil {
+	pipe := s.rdb.Pipeline()
+	pipe.SAdd(ctx, ActiveOrdersKey(riderID), orderID)
+	pipe.Del(ctx, "rider:active_orders_warm:"+riderID)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis sadd active order: %w", err)
 	}
 	return nil
 }
 
-// RemoveActiveOrder removes a completed/cancelled order_id from the rider's Redis set.
+// RemoveActiveOrder removes a completed/cancelled order_id from the rider's Redis set
+// and clears the idle warm sentinel.
 func (s *RedisLocationStore) RemoveActiveOrder(ctx context.Context, riderID, orderID string) error {
-	if err := s.rdb.SRem(ctx, ActiveOrdersKey(riderID), orderID).Err(); err != nil {
+	pipe := s.rdb.Pipeline()
+	pipe.SRem(ctx, ActiveOrdersKey(riderID), orderID)
+	pipe.Del(ctx, "rider:active_orders_warm:"+riderID)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("redis srem active order: %w", err)
 	}
 	return nil

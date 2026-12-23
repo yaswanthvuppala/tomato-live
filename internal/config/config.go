@@ -20,6 +20,7 @@ const (
 	defaultDBMaxConnLifetime   = time.Hour
 	defaultDBMaxConnIdleTime   = 15 * time.Minute
 	defaultDBHealthCheckPeriod = 30 * time.Second
+	defaultAvgSpeedKmh         = 22.0
 )
 
 // Config holds all validated runtime configuration for Tomato Live.
@@ -34,6 +35,7 @@ type Config struct {
 	WebhookSecret   string
 	EnableEvalHooks bool
 	LLMAPIKey       string
+	AvgSpeedKmh     float64
 
 	DBMaxConns          int32
 	DBMinConns          int32
@@ -56,6 +58,7 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
 		AppEnv:              defaultAppEnv,
 		Port:                defaultPort,
+		AvgSpeedKmh:         defaultAvgSpeedKmh,
 		DBMaxConns:          defaultDBMaxConns,
 		DBMinConns:          defaultDBMinConns,
 		DBMaxConnLifetime:   defaultDBMaxConnLifetime,
@@ -116,6 +119,15 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	// LLM_API_KEY is optional on Day 1 because M7 is implemented later.
 	if v, ok := lookupTrimmed(lookup, "LLM_API_KEY"); ok {
 		cfg.LLMAPIKey = v
+	}
+
+	if v, ok := lookupTrimmed(lookup, "AVG_SPEED_KMH"); ok {
+		speed, err := strconv.ParseFloat(v, 64)
+		if err != nil || speed <= 0 {
+			errs = append(errs, fmt.Errorf("AVG_SPEED_KMH must be a positive number, got %q", v))
+		} else {
+			cfg.AvgSpeedKmh = speed
+		}
 	}
 
 	if v, err := parseInt32Env(lookup, "DB_MAX_CONNS", cfg.DBMaxConns); err != nil {

@@ -107,6 +107,17 @@ func (s *Server) RegisterRoutes() http.Handler {
 		)
 	}
 
+	if s.trackingSvc != nil && s.jwtSigner != nil {
+		mux.Handle("GET /api/orders/{id}/track",
+			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.trackingSvc.HandleTrackOrder)),
+		)
+	}
+
+	if s.paymentsSvc != nil {
+		// Exact locked webhook path: authenticated strictly by raw-body HMAC X-Signature (NO JWT).
+		mux.HandleFunc("POST /api/payments/webhook", s.paymentsSvc.HandleWebhook)
+	}
+
 	// logging wraps recover so recovered panics are logged with status 500.
 	return requestIDMiddleware(loggingMiddleware(recoverMiddleware(s.corsMiddleware(mux))))
 }

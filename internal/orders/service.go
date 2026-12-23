@@ -46,11 +46,17 @@ type ActiveOrderTracker interface {
 	RemoveActiveOrder(ctx context.Context, riderID, orderID string) error
 }
 
+// StatusEventPublisher broadcasts order lifecycle transitions to M5 Redis Pub/Sub tracking.
+type StatusEventPublisher interface {
+	PublishStatusEvent(ctx context.Context, orderID, status string, riderID *string, updatedAt time.Time) error
+}
+
 // Service implements M2 catalog, idempotent order creation, FSM transitions, and order reads.
 type Service struct {
-	pool     *pgxpool.Pool
-	enqueuer DispatchEnqueuer
-	tracker  ActiveOrderTracker
+	pool      *pgxpool.Pool
+	enqueuer  DispatchEnqueuer
+	tracker   ActiveOrderTracker
+	statusPub StatusEventPublisher
 }
 
 // NewService constructs an orders Service backed by PostgreSQL.
@@ -66,6 +72,11 @@ func (s *Service) SetDispatchEnqueuer(enqueuer DispatchEnqueuer) {
 // SetActiveOrderTracker attaches the Redis active_orders cache cleanup hook called after rider release commits.
 func (s *Service) SetActiveOrderTracker(tracker ActiveOrderTracker) {
 	s.tracker = tracker
+}
+
+// SetStatusEventPublisher attaches the M5 status event publisher called after status transition commits.
+func (s *Service) SetStatusEventPublisher(pub StatusEventPublisher) {
+	s.statusPub = pub
 }
 
 // Restaurant represents a row from restaurants.
@@ -689,6 +700,14 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		trackCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if err := s.tracker.RemoveActiveOrder(trackCtx, *meta.riderID, orderID); err != nil {
 			slog.Warn("failed to remove active order from redis cache", "rider_id", *meta.riderID, "order_id", orderID, "error", err)
+		}
+		cancel()
+	}
+
+	if s.statusPub != nil {
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := s.statusPub.PublishStatusEvent(pubCtx, orderID, toStatus, order.RiderID, order.UpdatedAt); err != nil {
+			slog.Warn("failed to publish status tracking event", "order_id", orderID, "status", toStatus, "error", err)
 		}
 		cancel()
 	}
