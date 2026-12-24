@@ -191,3 +191,57 @@ func TestEvalActorsDisabledReturns404AndProtectedRoutesEnforceAuth(t *testing.T)
 		t.Fatalf("POST /api/orders as rider = %d, want 403", rec403.Code)
 	}
 }
+
+func TestDocsEndpoints(t *testing.T) {
+	s := &Server{}
+	h := s.RegisterRoutes()
+
+	// GET /docs returns 200 text/html with offline YAML fallback link.
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "/docs", nil))
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET /docs status = %d, want 200", recHTML.Code)
+	}
+	if ct := recHTML.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("GET /docs Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(recHTML.Body.String(), "/docs/openapi.yaml") {
+		t.Fatal("GET /docs HTML missing fallback link to /docs/openapi.yaml")
+	}
+
+	// GET /docs/openapi.yaml returns 200 and documents every locked contract path.
+	recYAML := httptest.NewRecorder()
+	h.ServeHTTP(recYAML, httptest.NewRequest(http.MethodGet, "/docs/openapi.yaml", nil))
+	if recYAML.Code != http.StatusOK {
+		t.Fatalf("GET /docs/openapi.yaml status = %d, want 200", recYAML.Code)
+	}
+	if ct := recYAML.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/yaml") {
+		t.Fatalf("GET /docs/openapi.yaml Content-Type = %q, want application/yaml", ct)
+	}
+	spec := recYAML.Body.String()
+	requiredPaths := []string{
+		"/health:",
+		"/api/auth/register:",
+		"/api/auth/login:",
+		"/api/eval/actors:",
+		"/api/restaurants:",
+		"/api/restaurants/{id}/menu:",
+		"/api/orders:",
+		"/api/orders/{id}:",
+		"/api/orders/{id}/history:",
+		"/api/orders/{id}/status:",
+		"/api/orders/{id}/track:",
+		"/api/riders/{id}/status:",
+		"/api/riders/{id}/location:",
+		"/api/riders/{id}/offers:",
+		"/api/riders/{id}/offers/{offerId}/accept:",
+		"/api/riders/{id}/offers/{offerId}/reject:",
+		"/api/payments/webhook:",
+		"/api/support/ask:",
+	}
+	for _, p := range requiredPaths {
+		if !strings.Contains(spec, p) {
+			t.Errorf("openapi.yaml missing documented path %s", p)
+		}
+	}
+}

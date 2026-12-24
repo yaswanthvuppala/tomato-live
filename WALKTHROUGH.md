@@ -4,6 +4,112 @@ This document is updated after every day's work so every function, method, SQL c
 
 ---
 
+## 20-Minute Walkthrough Script
+
+### 1. 2-Minute Architecture Pitch
+Tomato Live is a **single-city food delivery dispatch and live-tracking backend** built as a **modular monolith** in Go (stdlib `net/http` `ServeMux`, explicit SQL over PostgreSQL via `pgxpool`, Redis via `go-redis/v9`) engineered for **50,000 orders/day**. A modular monolith gives us clean domain boundaries (`internal/auth`, `orders`, `riders`, `dispatch`, `tracking`, `payments`, `support`) with zero distributed-transaction overhead, one deployable binary, and instant transparency in a code walkthrough.
+- **PostgreSQL (durable source of truth):** `users`, `restaurants`, `menu_items`, `riders`, `orders`, `order_items`, `order_status_history`, `dispatch_offers`, `payments`, `idempotency_keys`, `processed_webhooks`. Enforces invariants via `CHECK (active_orders <= capacity)`, partial `UNIQUE` indexes (`PENDING`/`ACCEPTED`), conditional `UPDATE ... WHERE`, and exact `BIGINT` paise arithmetic.
+- **Redis (ephemeral hot store):** `riders:geo` (`GEOADD`/`GEOSEARCH`), `rider:alive:<id>` (`EX 60` heartbeat), `rider:pos:<id>` (`EX 120` hash), `rider:owner:<id>` (`EX 600` cache so 5s pings make zero DB queries), `rider:active_orders:<id>` (+ 30s warm sentinel), `dispatch:queue` (`LPUSH`/`BRPOP`), `dispatch:retry` (delayed ZSET), and `order:track:<id>` Pub/Sub channel for stateless SSE fan-out.
+
+### 2. Exact Jump Map (M1–M7 & `/docs`)
+
+| Module | Routes | File(s) | Key Functions |
+| --- | --- | --- | --- |
+| **Core / Infra** | `GET /health`, `GET /` | `internal/config/config.go`, `internal/database/database.go`, `internal/httputil/httputil.go`, `internal/server/middleware.go`, `cmd/api/main.go` | `config.Load`, `database.New`/`Health`/`ClosePostgres`/`CloseRedis`, `DecodeStrictJSON`, `requestIDMiddleware`/`loggingMiddleware`/`recoverMiddleware`, `run` |
+| **M1 Auth & Eval** | `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/eval/actors` | `internal/auth/password.go`, `jwt.go`, `middleware.go`, `service.go`, `handler.go` | `HashPassword`, `Signer.Sign`/`Verify`, `RequireAuth`, `RequireRole`, `Register`, `Login`, `CreateEvalActors` |
+| **M2 Orders & FSM** | `GET/POST /api/restaurants`, `GET/POST /api/restaurants/{id}/menu`, `POST /api/orders`, `GET /api/orders/{id}`, `GET /api/orders/{id}/history`, `POST /api/orders/{id}/status` | `internal/orders/fsm.go`, `service.go`, `handler.go` | `ValidateTransition`, `CreateOrder`, `createOrderTx`, `lookupIdempotency`, `TransitionOrderStatus`, `applyConditionalStatusUpdate` |
+| **M3 Riders & GPS** | `PATCH /api/riders/{id}/status`, `POST /api/riders/{id}/location` | `internal/riders/store.go`, `service.go`, `handler.go` | `SaveLocation`, `SetOffline`, `NearbyAvailable`, `UpdateStatus`, `UpdateLocation`, `StartSnapshotSync`, `FlushSnapshotsOnce` |
+| **M4 Dispatch** | `GET /api/riders/{id}/offers`, `POST /api/riders/{id}/offers/{offerId}/reject`, `POST /api/riders/{id}/offers/{offerId}/accept` | `internal/dispatch/queue.go`, `worker.go`, `service.go`, `handler.go` | `Enqueue`, `Pop`, `ScheduleRetry`, `PromoteDueRetries`, `StartWorker`, `DispatchOnce`, `StartReaper`, `ReapExpiredOnce`, `AcceptOffer`, `RejectOffer` |
+| **M5 Live Tracking** | `GET /api/orders/{id}/track` (SSE) | `internal/tracking/eta.go`, `service.go`, `handler.go` | `HaversineDistanceKm`, `ComputeETASeconds`, `PublishRiderLocation`, `PublishStatusEvent`, `Subscribe`, `AuthorizeAndSnapshot`, `HandleTrackOrder` |
+| **M6 Webhooks** | `POST /api/payments/webhook` | `internal/payments/webhook.go`, `handler.go` | `ParseAndVerifySignature`, `ProcessWebhook`, `HandleWebhook` |
+| **M7 AI Support** | `POST /api/support/ask` | `internal/support/classifier.go`, `tools.go`, `llm.go`, `service.go`, `handler.go` | `ClassifyDelay`, `GetOrderStatus`, `GetDispatchTimeline`, `GetRiderLiveLocation`, `OpenAICompatibleProvider.Answer`, `buildFallbackAnswer`, `Service.Ask` |
+| **OpenAPI Docs** | `GET /docs`, `GET /docs/openapi.yaml` | `internal/server/docs.go`, `internal/server/openapi.yaml` | `HandleDocsUI`, `HandleOpenAPISpec` (`//go:embed openapi.yaml`) |
+
+### 3. Top 10 Hard Evaluator Questions (Tight 2-Sentence Answers)
+
+1. **How is zero double-assignment guaranteed?**
+   `dispatch.Service.AcceptOffer` executes a single Postgres transaction locking `riders → dispatch_offers → orders`, requiring `RowsAffected() == 1` on both the offer claim (`status = 'PENDING' AND expires_at > NOW()`) and order assignment (`status = 'READY' AND rider_id IS NULL`). As a DB backstop, partial unique indexes `uq_dispatch_offers_one_pending_per_order` and `uq_dispatch_offers_one_accepted_per_order` make two simultaneous `PENDING` or `ACCEPTED` offers physically impossible.
+2. **What happens on a late accept after the 30s timeout?**
+   `AcceptOffer` checks `AND expires_at > NOW()` against PostgreSQL's clock inside the transaction, so even before the reaper runs, a late accept rolls back with `409 OFFER_EXPIRED_OR_CLAIMED`. On its next 1s tick, `Worker.ReapExpiredOnce` marks it `EXPIRED` and re-queues `order_id`, where `DispatchOnce` excludes that rider and tries the next nearest candidate.
+3. **Why does the expiry reaper use `FOR UPDATE SKIP LOCKED`?**
+   If a rider is mid-accept right as `expires_at` passes, plain `FOR UPDATE` would block the entire reaper batch and risk lock-order inversion deadlocks. `SKIP LOCKED` in `ReapExpiredOnce` skips locked rows immediately and reaps the rest; if the in-flight accept rolls back, the next 1s sweep catches it cleanly.
+4. **How do you prevent webhook tampering and replay attacks?**
+   `payments.HandleWebhook` reads exact raw bytes via `io.ReadAll(http.MaxBytesReader(...))` before any JSON decoding, and `ParseAndVerifySignature` verifies `HMAC-SHA256("<t>.<rawBody>")` with constant-time `hmac.Equal` plus a `-60s..+300s` timestamp window. Inside the tx, `INSERT INTO processed_webhooks ... ON CONFLICT (event_id) DO NOTHING` returns `200 duplicate_ignored` on legitimate provider retries within the window.
+5. **Why send 5-second rider GPS pings to Redis instead of PostgreSQL?**
+   At 1,500 peak riders, Postgres would absorb ~300 `UPDATE`s/sec (~26M dead tuples/day, WAL churn, index bloat) and still need spatial queries. `RedisLocationStore.SaveLocation` pipelines `GEOADD` + `SET EX 60` + `HSET EX 120` in one round-trip, `UpdateLocation` checks `rider:owner:<id>` in Redis (zero DB reads in steady state), and `StartSnapshotSync` flushes coarse snapshots to Postgres only once per minute.
+6. **How do you prevent SSE disconnects and workers from leaking goroutines?**
+   `tracking.HandleTrackOrder` disables the server write timeout via `http.NewResponseController(w).SetWriteDeadline(time.Time{})`, defers `pubsub.Close()` and `ticker.Stop()`, and returns immediately on `r.Context().Done()`. Background workers (`StartWorker`, `StartReaper`, `StartSnapshotSync`) share a cancellable `workerCtx`, use a 2s `BRPOP` timeout, and are joined via `wg.Wait()` in `cmd/api/main.go` before closing Postgres and Redis.
+7. **How do you guarantee zero deadlocks across concurrent endpoints?**
+   Every multi-table transaction acquires locks in one global order: `riders → dispatch_offers → orders`. `AcceptOffer` locks `riders` before updating `dispatch_offers` and `orders`, `TransitionOrderStatus` locks `riders` before updating `orders` on delivery/cancel (and expires `dispatch_offers` before `orders` on `READY → CANCELLED`), and the reaper only touches `dispatch_offers` with `SKIP LOCKED`.
+8. **What if the API crashes right after `READY` commits, before Redis `LPUSH`?**
+   Because Postgres and Redis have no 2PC, a crash in that millisecond gap leaves a `READY` order off `dispatch:queue`; today `TransitionOrderStatus` logs that loudly without rolling back the committed order. Production hardening uses the **Transactional Outbox** pattern: write an `outbox_events` row inside the `READY` tx and have a relay goroutine `FOR UPDATE SKIP LOCKED` and `LPUSH` it with at-least-once delivery (safe because `DispatchOnce` is idempotent).
+9. **How does `POST /api/support/ask` prevent AI hallucinations and unauthorized leaks?**
+   `support.Service.Ask` authorizes the caller **before** invoking any LLM (`403` on non-owners) and exposes only 3 strictly read-only tools (`GetOrderStatus`, `GetDispatchTimeline`, `GetRiderLiveLocation`) hardcoded to the verified `order_id` — ignoring any hallucinated `order_id` in tool args. When `LLM_API_KEY` is empty (or upstream fails), `buildFallbackAnswer` renders facts directly from tool outputs and deterministic `ClassifyDelay`.
+10. **How do concurrent duplicate `POST /api/orders` calls and rider capacity limits hold under load?**
+    `CreateOrder` hashes the canonical request body (SHA-256) and relies on `UNIQUE (idempotency_key, user_id, endpoint)`: a racing duplicate hits `23505`, rolls back all tentative rows, and replays the winner's `201` (or returns `422` on payload mismatch). Rider capacity is protected by locking `riders FOR UPDATE`, checking `active_orders < capacity` in `AcceptOffer`, and the unbypassable DB constraint `CHECK (active_orders <= capacity)`.
+
+### 4. End-to-End Demo `curl` Sequence (Locked Contract)
+
+```bash
+BASE="http://localhost:8081"
+SECRET="whsec_aiopen_r2_test"
+
+# 1. Provision actors (also seeds Redis GEO/alive/pos/owner)
+curl -s -X POST "$BASE/api/eval/actors" -H "Content-Type: application/json" \
+  -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}' | jq .
+
+# Export IDs/tokens from step 1:
+# RIDER_ID, RIDER_TOKEN, REST_ID, REST_TOKEN, CUST_TOKEN
+MENU_ITEM_ID=$(curl -s "$BASE/api/restaurants/$REST_ID/menu" | jq -r '.items[0].id')
+
+# 2. Place order idempotently (repeat with same key -> X-Idempotent-Replay: true)
+ORDER_JSON=$(curl -s -X POST "$BASE/api/orders" \
+  -H "Authorization: Bearer $CUST_TOKEN" \
+  -H "Idempotency-Key: demo-order-1" \
+  -H "Content-Type: application/json" \
+  -d "{\"restaurant_id\":\"$REST_ID\",\"delivery_lat\":12.975,\"delivery_lng\":77.598,\"delivery_address\":\"12 MG Road\",\"items\":[{\"menu_item_id\":\"$MENU_ITEM_ID\",\"quantity\":2}]}")
+ORDER_ID=$(echo "$ORDER_JSON" | jq -r '.id')
+AMOUNT=$(echo "$ORDER_JSON" | jq -r '.total_paise')
+
+# 3. Send signed HMAC payment.succeeded webhook (moves PENDING_PAYMENT -> ACCEPTED)
+TS=$(date +%s)
+BODY="{\"id\":\"evt_demo_$TS\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"$ORDER_ID\",\"amount\":$AMOUNT}}"
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | awk '{print $2}')
+curl -s -X POST "$BASE/api/payments/webhook" \
+  -H "Content-Type: application/json" -H "X-Signature: t=$TS,v1=$SIG" --data-raw "$BODY" | jq .
+
+# 4. Advance order to READY (POST, NOT PATCH — enqueues to Redis dispatch:queue)
+curl -s -X POST "$BASE/api/orders/$ORDER_ID/status" \
+  -H "Authorization: Bearer $REST_TOKEN" -H "Content-Type: application/json" \
+  -d '{"status":"READY","reason":"food packed"}' | jq .
+
+# 5. Stream rider 5s GPS ping (Redis pipeline + Pub/Sub fan-out)
+curl -s -X POST "$BASE/api/riders/$RIDER_ID/location" \
+  -H "Authorization: Bearer $RIDER_TOKEN" -H "Content-Type: application/json" \
+  -d '{"lat":12.9722,"lng":77.5952,"heading":90,"speed_mps":6.1}' | jq .
+
+# 6. Open live SSE tracking stream (run in a second terminal to watch live updates)
+curl -N "$BASE/api/orders/$ORDER_ID/track" -H "Authorization: Bearer $CUST_TOKEN"
+
+# 7. Poll rider's active pending offers
+OFFER_ID=$(curl -s "$BASE/api/riders/$RIDER_ID/offers" -H "Authorization: Bearer $RIDER_TOKEN" | jq -r '.offers[0].offer_id')
+
+# 8. Atomically accept offer (riders -> dispatch_offers -> orders)
+curl -s -X POST "$BASE/api/riders/$RIDER_ID/offers/$OFFER_ID/accept" \
+  -H "Authorization: Bearer $RIDER_TOKEN" | jq .
+
+# 9. Ask grounded AI support (uses FallbackResponder if LLM_API_KEY is empty)
+curl -s -X POST "$BASE/api/support/ask" \
+  -H "Authorization: Bearer $CUST_TOKEN" -H "Content-Type: application/json" \
+  -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order and is it delayed?\"}" | jq .
+
+# 10. OpenAPI documentation
+curl -sI "$BASE/docs" | head -n 5
+curl -s "$BASE/docs/openapi.yaml" | head -n 20
+```
+
+---
+
 ## Day 1 — Scaffold, Pools, Full Schema & `Schema.md`
 
 ### Files Added / Modified
@@ -365,3 +471,41 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8081/api/payments/webhook"
 
 4. **Why is Haversine ETA approximate compared to a road-routing engine?**
    Haversine computes straight-line ("as the crow flies") great-circle distance over a sphere divided by a constant city speed (`22 km/h`). It ignores one-way streets, river bridges, flyovers, turn delays, and live traffic congestion—so it is fast, free, and deterministic for our MVP, while production systems keep Redis `GEOSEARCH` for coarse filtering and call a road-routing engine (e.g., OSRM/Valhalla/Google Directions) for road-network ETAs.
+
+---
+
+## Day 5 — M7 (Grounded AI Support), `/docs` OpenAPI, Hardening & Load Tests
+
+### Files Added / Modified
+- **M7 (`internal/support/`):** `classifier.go`, `tools.go`, `llm.go`, `service.go`, `handler.go`, `classifier_test.go`, `llm_test.go`, `integration_test.go` (`//go:build integration`)
+- **OpenAPI docs (`internal/server/`):** `openapi.yaml`, `docs.go` (`//go:embed openapi.yaml`), `routes.go`, `server.go`, `routes_test.go` (`TestDocsEndpoints`)
+- **Config & graceful shutdown:** `internal/config/config.go` (`LLM_BASE_URL`, `LLM_MODEL`), `.env.example`, `internal/database/database.go` (`ClosePostgres`, `CloseRedis`), `cmd/api/main.go` (`15s` shutdown sequence)
+- **Goroutine leak check & load tests:** `internal/dispatch/leak_test.go` (`//go:build integration`), `tests/load/dispatch.js` (k6), `tests/load/verify_invariants.sql`, `Makefile` (`verify` target)
+
+### Function-by-Function Reference
+
+#### Package `internal/support` (M7)
+
+| Function / Method | Signature | Responsibility & Safety Rationale |
+| --- | --- | --- |
+| `DefaultDelayThresholds` | `func DefaultDelayThresholds() DelayThresholds` | City SLA defaults (`payment=300s`, `restaurant_accept=180s`, `kitchen=900s`, `dispatch_wait=180s`, `pickup=600s`, `transit=1200s`). |
+| `ClassifyDelay` | `func ClassifyDelay(order, history, offers, now, thresholds) DelayClassification` | Pure-Go deterministic analyzer computing per-stage durations in seconds (using `now` for active stages and `cancelled_at` for cancelled orders). Selects highest `duration / threshold` breach ratio; flags `NO_RIDER_AVAILABLE` when stuck in `READY` with expired offers; handles M6's `placed_at == accepted_at` (`0s`) cleanly. |
+| `ToolDefinitions` | `func ToolDefinitions() []ToolDefinition` | Exposes strictly read-only JSON-Schema definitions (`get_order_status`, `get_dispatch_timeline`, `get_rider_live_location`) — zero mutating SQL is ever advertised. |
+| `(*Service).authorizeOrder` | `func (s *Service) authorizeOrder(ctx, orderID, req) error` | Shared RBAC check (`customer` owner, `restaurant` owner, assigned `rider`, or `admin`). Invoked both in `Ask` (before LLM calls) and inside every tool. |
+| `(*Service).GetOrderStatus` | `func (s *Service) GetOrderStatus(ctx, orderID, req) (OrderStatusToolOutput, error)` | Read-only `SELECT` over `orders LEFT JOIN payments` returning status, timestamps, payment status, and `total_paise`. |
+| `(*Service).GetDispatchTimeline` | `func (s *Service) GetDispatchTimeline(ctx, orderID, req) (DispatchTimelineToolOutput, error)` | Read-only load of `order_status_history` + `dispatch_offers` + `ClassifyDelay` output. |
+| `(*Service).GetRiderLiveLocation` | `func (s *Service) GetRiderLiveLocation(ctx, orderID, req) (RiderLocationToolOutput, error)` | Reads Redis `HGETALL rider:pos:<rider_id>` (fallback Postgres `last_lat/last_lng`) and computes Haversine distance & ETA to next waypoint. |
+| `NewOpenAICompatibleProvider` / `(*OpenAICompatibleProvider).Answer` | `func (p *OpenAICompatibleProvider) Answer(ctx, req) (LLMResponse, error)` | Stdlib `net/http` tool-calling client capped at **3 turns** and a strict **10s timeout**. Calls `req.ExecTool(ctx, tc.Function.Name)`, ignoring any hallucinated `order_id` argument emitted by the model. |
+| `buildFallbackAnswer` | `func buildFallbackAnswer(facts, delay) string` | Deterministic plain-English answer rendered strictly from the 3 tool outputs when `LLM_API_KEY` is empty (or upstream LLM fails), tagged `model_used: "fallback-rule-based"`. |
+| `(*Service).Ask` / `(*Service).HandleAsk` | `func (s *Service) Ask(...)` / `func (s *Service) HandleAsk(w, r)` | Strict JSON decode on `POST /api/support/ask`, ownership check first, gathers grounded facts via tools, runs LLM or fallback, returns `{answer, grounded_facts, delay_classification, tool_calls_used, model_used}`. |
+
+#### OpenAPI Docs, Shutdown & Load Verification
+
+| Component | Symbol / Path | Purpose |
+| --- | --- | --- |
+| `internal/server/docs.go` | `HandleOpenAPISpec`, `HandleDocsUI` | Embeds `internal/server/openapi.yaml` via `//go:embed`. Serves raw YAML at `GET /docs/openapi.yaml` (`application/yaml`) and Swagger UI HTML viewer at `GET /docs` (`text/html`) with an offline fallback link. |
+| `internal/database/database.go` | `ClosePostgres()`, `CloseRedis()` | Nil-safe, idempotent split shutdown methods preserving `Close()` compatibility. |
+| `cmd/api/main.go` | `run()` | Executes strict shutdown order on `SIGINT`/`SIGTERM`: `cancelWorkers()` → `app.HTTPServer.Shutdown(15s)` → `wg.Wait()` → `db.ClosePostgres()` → `db.CloseRedis()`. |
+| `internal/dispatch/leak_test.go` | `TestWorkerAndReaperNoGoroutineLeakIntegration` | Asserts `runtime.NumGoroutine()` returns to baseline after cancelling `StartWorker` and `StartReaper`. *(Optional production profiling: run `net/http/pprof` on a private localhost-only admin port such as `127.0.0.1:6060` — never on the public API mux.)* |
+| `tests/load/dispatch.js` | k6 scenarios | Drives 100 riders sending 5s pings, 300 orders over 2 min w/ `Idempotency-Key` retries, signed `payment.succeeded` webhooks (`k6/crypto`), `POST /status` (`READY`), offer polling, and concurrent duplicate accept races. |
+| `tests/load/verify_invariants.sql` | `DO $$ ... $$` | Fails loudly with `RAISE EXCEPTION` if any duplicate `ACCEPTED`, multi-`PENDING`, rider capacity breach, illegal history transition, duplicate payment, or duplicate webhook exists. |

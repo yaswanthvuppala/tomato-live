@@ -16,6 +16,8 @@ func (s *Server) RegisterRoutes() http.Handler {
 	// Exact root match ("GET /{$}") so unknown paths return 404 instead of 200.
 	mux.HandleFunc("GET /{$}", s.HelloWorldHandler)
 	mux.HandleFunc("GET /health", s.healthHandler)
+	mux.HandleFunc("GET /docs", s.HandleDocsUI)
+	mux.HandleFunc("GET /docs/openapi.yaml", s.HandleOpenAPISpec)
 
 	if s.authSvc != nil && s.jwtSigner != nil {
 		mux.HandleFunc("POST /api/auth/register", s.authSvc.HandleRegister)
@@ -116,6 +118,12 @@ func (s *Server) RegisterRoutes() http.Handler {
 	if s.paymentsSvc != nil {
 		// Exact locked webhook path: authenticated strictly by raw-body HMAC X-Signature (NO JWT).
 		mux.HandleFunc("POST /api/payments/webhook", s.paymentsSvc.HandleWebhook)
+	}
+
+	if s.supportSvc != nil && s.jwtSigner != nil {
+		mux.Handle("POST /api/support/ask",
+			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.supportSvc.HandleAsk)),
+		)
 	}
 
 	// logging wraps recover so recovered panics are logged with status 500.

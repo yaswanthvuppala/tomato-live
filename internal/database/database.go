@@ -132,19 +132,32 @@ func (c *Client) Health(ctx context.Context) HealthStatus {
 	return status
 }
 
-// Close releases Redis and PostgreSQL resources. Safe to call on a nil Client.
+// ClosePostgres closes the PostgreSQL connection pool. Safe to call multiple times or on a nil Client.
+func (c *Client) ClosePostgres() {
+	if c == nil || c.pool == nil {
+		return
+	}
+	c.pool.Close()
+	c.pool = nil
+}
+
+// CloseRedis closes the Redis client pool. Safe to call multiple times or on a nil Client.
+func (c *Client) CloseRedis() error {
+	if c == nil || c.redis == nil {
+		return nil
+	}
+	err := c.redis.Close()
+	c.redis = nil
+	return err
+}
+
+// Close releases PostgreSQL and Redis resources. Safe to call multiple times or on a nil Client.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
-	var redisErr error
-	if c.redis != nil {
-		redisErr = c.redis.Close()
-	}
-	if c.pool != nil {
-		c.pool.Close()
-	}
-	return redisErr
+	c.ClosePostgres()
+	return c.CloseRedis()
 }
 
 func checkPostgres(ctx context.Context, pool *pgxpool.Pool) PostgresHealth {

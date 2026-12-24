@@ -1,0 +1,815 @@
+openapi: 3.0.3
+info:
+  title: Tomato Live API
+  version: 1.0.0
+  description: >-
+    High-concurrency food delivery order dispatch and live tracking backend
+    covering M1 (Auth/RBAC/Eval), M2 (Catalog/Idempotent Orders/FSM),
+    M3 (Rider Redis GPS), M4 (Async Dispatch & Atomic Accept),
+    M5 (Realtime SSE Tracking & Haversine ETA), M6 (Signed Payment Webhooks),
+    and M7 (Grounded Read-Only AI Support & Deterministic Delay Classifier).
+servers:
+  - url: http://localhost:8081
+    description: Local dev server (.env PORT=8081)
+  - url: http://localhost:8080
+    description: Default server (.env.example PORT=8080)
+tags:
+  - name: Health
+  - name: Auth
+  - name: Eval Hooks
+  - name: Catalog
+  - name: Orders
+  - name: Riders
+  - name: Dispatch
+  - name: Tracking
+  - name: Payments
+  - name: Support
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT returned by /api/auth/register, /api/auth/login, or /api/eval/actors.
+  parameters:
+    IDParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OfferIDParam:
+      name: offerId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Unique key scoped per (idempotency_key, user_id, endpoint).
+        Retrying with the same key and canonical body replays the original 201 response
+        (header X-Idempotent-Replay: true). Reusing the key with a different body returns 422.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      example: order-idem-001
+    WebhookSignatureHeader:
+      name: X-Signature
+      in: header
+      required: true
+      description: >-
+        Format: t=<unix seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw body>")>.
+        Verified on exact raw body bytes with constant-time hmac.Equal.
+        Replay window: -60s future skew to 300s age.
+      schema:
+        type: string
+      example: t=1700000000,v1=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              example: CONFLICT
+            message:
+              type: string
+              example: offer expired or already claimed
+            request_id:
+              type: string
+              example: 85872ff405a41cb583c7aa56329b9d53
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [up, down]
+        postgres:
+          type: object
+          properties:
+            status: { type: string }
+            latency_ms: { type: integer }
+            total_conns: { type: integer }
+            acquired_conns: { type: integer }
+            idle_conns: { type: integer }
+            constructing_conns: { type: integer }
+            max_conns: { type: integer }
+            error: { type: string }
+        redis:
+          type: object
+          properties:
+            status: { type: string }
+            latency_ms: { type: integer }
+            total_conns: { type: integer }
+            idle_conns: { type: integer }
+            stale_conns: { type: integer }
+            error: { type: string }
+    RegisterRequest:
+      type: object
+      required: [email, password, name, role]
+      additionalProperties: false
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8, maxLength: 72 }
+        name: { type: string }
+        role: { type: string, enum: [customer, restaurant, rider] }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      additionalProperties: false
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    AuthResponse:
+      type: object
+      properties:
+        user:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            email: { type: string, format: email }
+            name: { type: string }
+            role: { type: string, enum: [customer, restaurant, rider, admin] }
+            rider_id: { type: string, format: uuid }
+        token: { type: string }
+    EvalActorsRequest:
+      type: object
+      required: [riders, restaurants, customers, near]
+      additionalProperties: false
+      properties:
+        riders: { type: integer, minimum: 0, maximum: 100 }
+        restaurants: { type: integer, minimum: 0, maximum: 100 }
+        customers: { type: integer, minimum: 0, maximum: 100 }
+        rider_capacity: { type: integer, minimum: 1, maximum: 20, default: 2 }
+        near:
+          type: object
+          required: [lat, lng]
+          additionalProperties: false
+          properties:
+            lat: { type: number, minimum: -90, maximum: 90 }
+            lng: { type: number, minimum: -180, maximum: 180 }
+    EvalActorsResponse:
+      type: object
+      required: [riders, restaurants, customers]
+      properties:
+        riders:
+          type: array
+          items:
+            type: object
+            required: [id, token, capacity]
+            properties:
+              id: { type: string, format: uuid }
+              token: { type: string }
+              capacity: { type: integer }
+        restaurants:
+          type: array
+          items:
+            type: object
+            required: [id, token]
+            properties:
+              id: { type: string, format: uuid }
+              token: { type: string }
+        customers:
+          type: array
+          items:
+            type: object
+            required: [id, token]
+            properties:
+              id: { type: string, format: uuid }
+              token: { type: string }
+    Restaurant:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        owner_id: { type: string, format: uuid }
+        name: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        is_open: { type: boolean }
+        created_at: { type: string, format: date-time }
+    MenuItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        restaurant_id: { type: string, format: uuid }
+        name: { type: string }
+        price_paise: { type: integer, format: int64, minimum: 0 }
+        is_available: { type: boolean }
+        created_at: { type: string, format: date-time }
+    CreateOrderRequest:
+      type: object
+      required: [restaurant_id, delivery_lat, delivery_lng, delivery_address, items]
+      additionalProperties: false
+      properties:
+        restaurant_id: { type: string, format: uuid }
+        delivery_lat: { type: number, minimum: -90, maximum: 90 }
+        delivery_lng: { type: number, minimum: -180, maximum: 180 }
+        delivery_address: { type: string }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: object
+            required: [menu_item_id, quantity]
+            additionalProperties: false
+            properties:
+              menu_item_id: { type: string, format: uuid }
+              quantity: { type: integer, minimum: 1 }
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        customer_id: { type: string, format: uuid }
+        restaurant_id: { type: string, format: uuid }
+        rider_id: { type: string, format: uuid, nullable: true }
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, PLACED, ACCEPTED, READY, ASSIGNED, PICKED_UP, DELIVERED, CANCELLED]
+        total_paise: { type: integer, format: int64 }
+        delivery_lat: { type: number }
+        delivery_lng: { type: number }
+        delivery_address: { type: string }
+        created_at: { type: string, format: date-time }
+        placed_at: { type: string, format: date-time, nullable: true }
+        accepted_at: { type: string, format: date-time, nullable: true }
+        ready_at: { type: string, format: date-time, nullable: true }
+        assigned_at: { type: string, format: date-time, nullable: true }
+        picked_up_at: { type: string, format: date-time, nullable: true }
+        delivered_at: { type: string, format: date-time, nullable: true }
+        cancelled_at: { type: string, format: date-time, nullable: true }
+        updated_at: { type: string, format: date-time }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              order_id: { type: string, format: uuid }
+              menu_item_id: { type: string, format: uuid }
+              item_name_snapshot: { type: string }
+              unit_price_paise: { type: integer, format: int64 }
+              quantity: { type: integer }
+    TrackingEvent:
+      type: object
+      required: [order_id, status, updated_at]
+      properties:
+        order_id: { type: string, format: uuid }
+        rider_id: { type: string, format: uuid }
+        status: { type: string }
+        lat: { type: number }
+        lng: { type: number }
+        distance_km: { type: number }
+        eta_seconds: { type: integer }
+        updated_at: { type: string, format: date-time }
+    WebhookPayload:
+      type: object
+      required: [id, type, data]
+      properties:
+        id: { type: string, example: evt_123456 }
+        type: { type: string, enum: [payment.succeeded, payment.failed] }
+        data:
+          type: object
+          required: [order_id, amount]
+          properties:
+            order_id: { type: string, format: uuid }
+            amount:
+              type: integer
+              format: int64
+              description: Exact integer minor units (paise) matching orders.total_paise.
+              example: 59800
+    RiderOffersResponse:
+      type: object
+      required: [offers]
+      properties:
+        offers:
+          type: array
+          items:
+            type: object
+            required: [offer_id, order_id]
+            properties:
+              offer_id: { type: string, format: uuid }
+              order_id: { type: string, format: uuid }
+              attempt_number: { type: integer }
+              expires_at: { type: string, format: date-time }
+              pickup_lat: { type: number }
+              pickup_lng: { type: number }
+              delivery_lat: { type: number }
+              delivery_lng: { type: number }
+              delivery_address: { type: string }
+              restaurant_name: { type: string }
+    DelayClassification:
+      type: object
+      required: [primary_reason, stage_durations_sec, offer_attempts, expired_offers]
+      properties:
+        primary_reason:
+          type: string
+          enum:
+            - PAYMENT_DELAY
+            - RESTAURANT_ACCEPT_DELAY
+            - KITCHEN_DELAY
+            - NO_RIDER_AVAILABLE
+            - PICKUP_DELAY
+            - TRAFFIC_SLOWDOWN
+            - ON_TIME
+        stage_durations_sec:
+          type: object
+          additionalProperties: { type: integer }
+        offer_attempts: { type: integer }
+        expired_offers: { type: integer }
+    SupportAskRequest:
+      type: object
+      required: [order_id, question]
+      additionalProperties: false
+      properties:
+        order_id: { type: string, format: uuid }
+        question: { type: string, example: "Why is my order delayed and where is my rider?" }
+    SupportAskResponse:
+      type: object
+      required: [answer, grounded_facts, delay_classification, tool_calls_used, model_used]
+      properties:
+        answer: { type: string }
+        grounded_facts: { type: object }
+        delay_classification: { $ref: "#/components/schemas/DelayClassification" }
+        tool_calls_used:
+          type: array
+          items: { type: string }
+        model_used: { type: string, example: fallback-rule-based }
+  responses:
+    BadRequest:
+      description: Validation or malformed JSON error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Unauthorized:
+      description: Missing, invalid, or expired JWT or webhook signature
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: Insufficient role or resource ownership
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Conflict:
+      description: Illegal transition, concurrent race, expired offer, or rider full
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    UnprocessableEntity:
+      description: Semantic mismatch (IDEMPOTENCY_KEY_REUSED or AMOUNT_MISMATCH)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+paths:
+  /:
+    get:
+      tags: [Health]
+      summary: Root smoke check
+      responses:
+        "200":
+          description: OK
+  /health:
+    get:
+      tags: [Health]
+      summary: Check PostgreSQL and Redis health and pool statistics
+      responses:
+        "200":
+          description: Both dependencies are healthy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthStatus" }
+        "503":
+          description: One or more dependencies are down
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthStatus" }
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a customer, restaurant, or rider (admin self-registration blocked)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: User registered
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Login and receive an HS256 JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/eval/actors:
+    post:
+      tags: [Eval Hooks]
+      summary: Provision test riders, restaurants (with default menu item), and customers
+      description: >-
+        Only registered when ENABLE_EVAL_HOOKS=true (returns 404 otherwise).
+        Seeds riders into Postgres and Redis (riders:geo, rider:alive:<id>, rider:pos:<id>, rider:owner:<id>).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EvalActorsRequest" }
+      responses:
+        "201":
+          description: Actors provisioned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvalActorsResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/restaurants:
+    get:
+      tags: [Catalog]
+      summary: List open restaurants (public)
+      responses:
+        "200":
+          description: Open restaurants
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  restaurants:
+                    type: array
+                    items: { $ref: "#/components/schemas/Restaurant" }
+    post:
+      tags: [Catalog]
+      summary: Create a restaurant (restaurant or admin role)
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, lat, lng]
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                lat: { type: number }
+                lng: { type: number }
+                is_open: { type: boolean }
+                owner_id: { type: string, format: uuid }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/restaurants/{id}/menu:
+    get:
+      tags: [Catalog]
+      summary: List available menu items for a restaurant (public)
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      responses:
+        "200":
+          description: Menu items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/MenuItem" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Catalog]
+      summary: Add a menu item (restaurant owner or admin)
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, price_paise]
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                price_paise: { type: integer, format: int64, minimum: 0 }
+                is_available: { type: boolean }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MenuItem" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/orders:
+    post:
+      tags: [Orders]
+      summary: Place an order idempotently (customer role)
+      description: Requires Idempotency-Key header. Computes total_paise server-side in integer paise.
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKeyHeader" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateOrderRequest" }
+      responses:
+        "201":
+          description: Order created (or replayed with X-Idempotent-Replay: true)
+          headers:
+            X-Idempotent-Replay:
+              schema: { type: string, example: "true" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+  /api/orders/{id}:
+    get:
+      tags: [Orders]
+      summary: Get order details and line-item snapshots
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      responses:
+        "200":
+          description: Order details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/orders/{id}/history:
+    get:
+      tags: [Orders]
+      summary: Get chronological order_status_history audit log
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      responses:
+        "200":
+          description: Audit trail
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/orders/{id}/status:
+    post:
+      tags: [Orders]
+      summary: Advance order status via validated FSM (POST, NOT PATCH)
+      description: >-
+        Enforces role, ownership, legal transition table, and conditional UPDATE (RowsAffected()==1).
+        Moving to READY enqueues order_id to Redis dispatch:queue after commit.
+        READY -> ASSIGNED is reserved exclusively for atomic offer acceptance.
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              additionalProperties: false
+              properties:
+                status:
+                  type: string
+                  enum: [PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+                reason: { type: string }
+      responses:
+        "200":
+          description: Order updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/orders/{id}/track:
+    get:
+      tags: [Tracking]
+      summary: Realtime Server-Sent Events (SSE) tracking stream with live coordinates and Haversine ETA
+      description: >-
+        Streams text/event-stream events backed by Redis Pub/Sub channel order:track:<order_id>.
+        Initial event: "event: snapshot\ndata: <TrackingEvent JSON>\n\n".
+        Subsequent events: "event: update\ndata: <TrackingEvent JSON>\n\n".
+        Keepalive comment every 15s: ": keepalive\n\n".
+        WriteTimeout is disabled per request via http.NewResponseController.
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      responses:
+        "200":
+          description: SSE stream opened
+          content:
+            text/event-stream:
+              schema: { type: string }
+              example: |
+                event: snapshot
+                data: {"order_id":"...","rider_id":"...","status":"ASSIGNED","lat":12.97,"lng":77.59,"distance_km":0.42,"eta_seconds":69,"updated_at":"2026-12-23T12:00:00Z"}
+
+                event: update
+                data: {"order_id":"...","rider_id":"...","status":"ASSIGNED","lat":12.972,"lng":77.595,"distance_km":0.21,"eta_seconds":35,"updated_at":"2026-12-23T12:00:05Z"}
+
+                : keepalive
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/riders/{id}/status:
+    patch:
+      tags: [Riders]
+      summary: Toggle rider status OFFLINE / AVAILABLE / BUSY
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              additionalProperties: false
+              properties:
+                status: { type: string, enum: [OFFLINE, AVAILABLE, BUSY] }
+      responses:
+        "200": { description: Rider updated }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/riders/{id}/location:
+    post:
+      tags: [Riders]
+      summary: Ingest 5-second rider GPS ping into Redis and fan out ETA updates
+      description: >-
+        Pipelined exclusively to Redis (GEOADD riders:geo, SET rider:alive:<id> EX 60,
+        HSET rider:pos:<id> EX 120). Also publishes live distance & ETA to order:track:<order_id>.
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              additionalProperties: false
+              properties:
+                lat: { type: number, minimum: -90, maximum: 90 }
+                lng: { type: number, minimum: -180, maximum: 180 }
+                heading: { type: number, minimum: 0, maximum: 360 }
+                speed_mps: { type: number, minimum: 0 }
+      responses:
+        "200": { description: Location accepted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/riders/{id}/offers:
+    get:
+      tags: [Dispatch]
+      summary: List active unexpired PENDING offers for a rider
+      security: [{ BearerAuth: [] }]
+      parameters: [{ $ref: "#/components/parameters/IDParam" }]
+      responses:
+        "200":
+          description: Active offers
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RiderOffersResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/riders/{id}/offers/{offerId}/accept:
+    post:
+      tags: [Dispatch]
+      summary: Atomically accept a dispatch offer (riders -> dispatch_offers -> orders)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/IDParam" }
+        - { $ref: "#/components/parameters/OfferIDParam" }
+      responses:
+        "200": { description: Offer accepted and order assigned }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/riders/{id}/offers/{offerId}/reject:
+    post:
+      tags: [Dispatch]
+      summary: Reject an unexpired PENDING offer and immediately re-queue the order
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/IDParam" }
+        - { $ref: "#/components/parameters/OfferIDParam" }
+      responses:
+        "200": { description: Offer rejected and order re-queued }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/payments/webhook:
+    post:
+      tags: [Payments]
+      summary: Signed payment webhook (NO JWT; HMAC-SHA256 authenticated)
+      description: >-
+        Reads raw HTTP body bytes before JSON parsing.
+        Header X-Signature format: t=<unix seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw body>")>.
+        Deduplicates payload.id in processed_webhooks, validates exact int64 data.amount == orders.total_paise,
+        and transitions PENDING_PAYMENT|PLACED -> ACCEPTED on payment.succeeded.
+      parameters: [{ $ref: "#/components/parameters/WebhookSignatureHeader" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookPayload" }
+      responses:
+        "200":
+          description: Processed or duplicate_ignored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [processed, duplicate_ignored, payment_failed_recorded] }
+                  event_id: { type: string }
+                  order_id: { type: string, format: uuid }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/UnprocessableEntity" }
+  /api/support/ask:
+    post:
+      tags: [Support]
+      summary: Grounded read-only AI support assistant with deterministic delay classification
+      description: >-
+        Customers may query only their own orders; restaurant owners their restaurant's orders;
+        assigned riders their assigned orders; admin any order.
+        Uses LLM_API_KEY tool-calling (max 3 turns, 10s timeout) or deterministic FallbackResponder when unset.
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SupportAskRequest" }
+      responses:
+        "200":
+          description: Grounded support answer
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SupportAskResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }

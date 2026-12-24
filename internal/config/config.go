@@ -21,6 +21,8 @@ const (
 	defaultDBMaxConnIdleTime   = 15 * time.Minute
 	defaultDBHealthCheckPeriod = 30 * time.Second
 	defaultAvgSpeedKmh         = 22.0
+	defaultLLMBaseURL          = "https://api.openai.com/v1/chat/completions"
+	defaultLLMModel            = "gpt-4o-mini"
 )
 
 // Config holds all validated runtime configuration for Tomato Live.
@@ -35,6 +37,8 @@ type Config struct {
 	WebhookSecret   string
 	EnableEvalHooks bool
 	LLMAPIKey       string
+	LLMBaseURL      string
+	LLMModel        string
 	AvgSpeedKmh     float64
 
 	DBMaxConns          int32
@@ -58,6 +62,8 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
 		AppEnv:              defaultAppEnv,
 		Port:                defaultPort,
+		LLMBaseURL:          defaultLLMBaseURL,
+		LLMModel:            defaultLLMModel,
 		AvgSpeedKmh:         defaultAvgSpeedKmh,
 		DBMaxConns:          defaultDBMaxConns,
 		DBMinConns:          defaultDBMinConns,
@@ -116,9 +122,19 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 		}
 	}
 
-	// LLM_API_KEY is optional on Day 1 because M7 is implemented later.
+	// LLM_API_KEY is optional; when empty, M7 support uses a deterministic grounded FallbackResponder.
 	if v, ok := lookupTrimmed(lookup, "LLM_API_KEY"); ok {
 		cfg.LLMAPIKey = v
+	}
+	if v, ok := lookupTrimmed(lookup, "LLM_BASE_URL"); ok {
+		if err := validateURLScheme(v, "LLM_BASE_URL", "http", "https"); err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.LLMBaseURL = v
+		}
+	}
+	if v, ok := lookupTrimmed(lookup, "LLM_MODEL"); ok {
+		cfg.LLMModel = v
 	}
 
 	if v, ok := lookupTrimmed(lookup, "AVG_SPEED_KMH"); ok {

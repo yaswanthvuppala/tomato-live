@@ -16,6 +16,7 @@ import (
 	"tomato-live/internal/orders"
 	"tomato-live/internal/payments"
 	"tomato-live/internal/riders"
+	"tomato-live/internal/support"
 	"tomato-live/internal/tracking"
 )
 
@@ -32,6 +33,7 @@ type App struct {
 	LocationStore  riders.LocationStore
 	TrackingSvc    *tracking.Service
 	PaymentsSvc    *payments.Service
+	SupportSvc     *support.Service
 }
 
 // Server owns HTTP routing and domain service handles for Tomato Live.
@@ -45,6 +47,7 @@ type Server struct {
 	dispatchSvc *dispatch.Service
 	trackingSvc *tracking.Service
 	paymentsSvc *payments.Service
+	supportSvc  *support.Service
 }
 
 // NewApp wires all domain services, cross-module hooks, HTTP routes, and background workers.
@@ -94,8 +97,14 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 	}
 
 	var paymentsSvc *payments.Service
+	var supportSvc *support.Service
 	if pool != nil {
 		paymentsSvc = payments.NewService(pool, cfg.WebhookSecret, trackingSvc)
+		var llm support.LLMProvider
+		if cfg.LLMAPIKey != "" {
+			llm = support.NewOpenAICompatibleProvider(cfg.LLMAPIKey, cfg.LLMBaseURL, cfg.LLMModel)
+		}
+		supportSvc = support.NewService(pool, rdb, llm, cfg.AvgSpeedKmh)
 	}
 
 	s := &Server{
@@ -108,6 +117,7 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		dispatchSvc: dispatchSvc,
 		trackingSvc: trackingSvc,
 		paymentsSvc: paymentsSvc,
+		supportSvc:  supportSvc,
 	}
 
 	httpServer := &http.Server{
@@ -127,6 +137,7 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		LocationStore:  locStore,
 		TrackingSvc:    trackingSvc,
 		PaymentsSvc:    paymentsSvc,
+		SupportSvc:     supportSvc,
 	}, nil
 }
 

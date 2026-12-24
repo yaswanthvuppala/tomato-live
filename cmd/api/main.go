@@ -20,7 +20,7 @@ import (
 
 const (
 	startupTimeout  = 10 * time.Second
-	shutdownTimeout = 10 * time.Second
+	shutdownTimeout = 15 * time.Second
 )
 
 func main() {
@@ -46,9 +46,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize databases: %w", err)
 	}
+	// Safety net if startup fails before explicit ordered shutdown runs.
 	defer func() {
-		if err := db.Close(); err != nil {
-			log.Printf("error closing database clients: %v", err)
+		db.ClosePostgres()
+		if err := db.CloseRedis(); err != nil {
+			log.Printf("error closing redis client: %v", err)
 		}
 	}()
 
@@ -57,7 +59,6 @@ func run() error {
 		return fmt.Errorf("create http server: %w", err)
 	}
 
-	// Background workers share workerCtx and stop cleanly after HTTP requests finish draining.
 	workerCtx, cancelWorkers := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	if app.RidersService != nil {
@@ -96,15 +97,20 @@ func run() error {
 		stop()
 	}
 
+	// Shutdown sequence: cancel background workers -> HTTP Shutdown (15s) -> wg.Wait() -> db.Close -> redis.Close.
+	cancelWorkers()
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer shutdownCancel()
-
 	if err := app.HTTPServer.Shutdown(shutdownCtx); err != nil && runErr == nil {
 		runErr = fmt.Errorf("graceful shutdown failed: %w", err)
 	}
 
-	cancelWorkers()
 	wg.Wait()
+	db.ClosePostgres()
+	if err := db.CloseRedis(); err != nil && runErr == nil {
+		runErr = fmt.Errorf("close redis failed: %w", err)
+	}
 
 	if runErr != nil {
 		return runErr
