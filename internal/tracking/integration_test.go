@@ -194,6 +194,7 @@ func TestSSETrackingSnapshotLiveUpdateAndDisconnectIntegration(t *testing.T) {
 	orderID = ord.ID
 
 	_, _ = db.Pool().Exec(ctx, `UPDATE orders SET status = 'PLACED', placed_at = NOW() WHERE id = $1`, orderID)
+	_, _ = db.Pool().Exec(ctx, `UPDATE payments SET status = 'SUCCEEDED', updated_at = NOW() WHERE order_id = $1`, orderID)
 	doJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", rest.Token, nil, map[string]string{"status": orders.StatusAccepted})
 	doJSON(t, http.MethodPost, ts.URL+"/api/orders/"+orderID+"/status", rest.Token, nil, map[string]string{"status": orders.StatusReady})
 	_ = db.Redis().LRem(ctx, dispatch.QueueKey, 0, orderID).Err()

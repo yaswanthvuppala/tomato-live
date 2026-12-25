@@ -34,6 +34,10 @@ func (f *fakeLocationStore) SetOffline(ctx context.Context, riderID string) erro
 	return nil
 }
 
+func (f *fakeLocationStore) HasAliveKeys(ctx context.Context, riderIDs []string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+
 func (f *fakeLocationStore) NearbyAvailable(ctx context.Context, lat, lng, radiusKm float64, excludeIDs []string) ([]NearbyRider, error) {
 	return nil, nil
 }

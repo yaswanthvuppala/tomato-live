@@ -189,6 +189,9 @@ func (e *testEnv) createReadyOrder(t *testing.T, rest auth.EvalRestaurantActor, 
 	if _, err := e.db.Pool().Exec(ctx, `UPDATE orders SET status = 'PLACED', placed_at = NOW() WHERE id = $1`, ord.ID); err != nil {
 		t.Fatalf("set PLACED: %v", err)
 	}
+	if _, err := e.db.Pool().Exec(ctx, `UPDATE payments SET status = 'SUCCEEDED', updated_at = NOW() WHERE order_id = $1`, ord.ID); err != nil {
+		t.Fatalf("set payment SUCCEEDED: %v", err)
+	}
 	code, raw = doJSON(t, http.MethodPost, e.ts.URL+"/api/orders/"+ord.ID+"/status", rest.Token, nil, map[string]string{
 		"status": orders.StatusAccepted,
 	})

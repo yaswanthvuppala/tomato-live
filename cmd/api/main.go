@@ -62,10 +62,14 @@ func run() error {
 	workerCtx, cancelWorkers := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	if app.RidersService != nil {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			app.RidersService.StartSnapshotSync(workerCtx, riders.DefaultSnapshotSyncInterval)
+		}()
+		go func() {
+			defer wg.Done()
+			app.RidersService.StartStaleRiderReaper(workerCtx, riders.DefaultStaleCheckInterval, riders.AliveTTL)
 		}()
 	}
 	if app.DispatchWorker != nil {

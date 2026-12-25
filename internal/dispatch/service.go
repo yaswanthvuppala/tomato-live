@@ -35,16 +35,19 @@ type OfferView struct {
 	DeliveryLng     float64   `json:"delivery_lng"`
 	DeliveryAddress string    `json:"delivery_address"`
 	RestaurantName  string    `json:"restaurant_name"`
+	SurgeMultiplier float64   `json:"surge_multiplier,omitempty"`
+	DetourKm        *float64  `json:"detour_km,omitempty"`
 }
 
 // AcceptResult is returned on a successful atomic offer acceptance.
 type AcceptResult struct {
-	OfferID      string `json:"offer_id"`
-	OrderID      string `json:"order_id"`
-	RiderID      string `json:"rider_id"`
-	OrderStatus  string `json:"order_status"`
-	ActiveOrders int    `json:"active_orders"`
-	RiderStatus  string `json:"rider_status"`
+	OfferID      string  `json:"offer_id"`
+	OrderID      string  `json:"order_id"`
+	RiderID      string  `json:"rider_id"`
+	OrderStatus  string  `json:"order_status"`
+	ActiveOrders int     `json:"active_orders"`
+	RiderStatus  string  `json:"rider_status"`
+	BatchID      *string `json:"batch_id,omitempty"`
 }
 
 // StatusEventPublisher broadcasts order assignment transitions to M5 live tracking.
@@ -90,7 +93,8 @@ func (s *Service) ListRiderOffers(ctx context.Context, actorID, role, riderID st
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT d.id, d.order_id, d.attempt_number, d.expires_at,
-		       rest.lat, rest.lng, o.delivery_lat, o.delivery_lng, o.delivery_address, rest.name
+		       rest.lat, rest.lng, o.delivery_lat, o.delivery_lng, o.delivery_address, rest.name,
+		       d.surge_multiplier, d.detour_km
 		FROM dispatch_offers d
 		JOIN orders o ON o.id = d.order_id
 		JOIN restaurants rest ON rest.id = o.restaurant_id
@@ -110,6 +114,7 @@ func (s *Service) ListRiderOffers(ctx context.Context, actorID, role, riderID st
 			&ov.OfferID, &ov.OrderID, &ov.AttemptNumber, &ov.ExpiresAt,
 			&ov.PickupLat, &ov.PickupLng, &ov.DeliveryLat, &ov.DeliveryLng,
 			&ov.DeliveryAddress, &ov.RestaurantName,
+			&ov.SurgeMultiplier, &ov.DetourKm,
 		); err != nil {
 			return nil, fmt.Errorf("scan rider offer: %w", err)
 		}
@@ -214,11 +219,42 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 	}
 
 	// Step 3: Conditionally assign orders (requires RowsAffected() == 1).
+	var batchID *string
+	if activeOrders == 1 {
+		var existingOrderID string
+		var existingBatchID *string
+		err := tx.QueryRow(ctx, `
+			SELECT id, batch_id
+			FROM orders
+			WHERE rider_id = $1 AND status IN ('ASSIGNED', 'PICKED_UP') AND id <> $2
+			ORDER BY assigned_at ASC NULLS LAST
+			LIMIT 1`,
+			riderID, orderID,
+		).Scan(&existingOrderID, &existingBatchID)
+		if err == nil {
+			bid := existingOrderID
+			if existingBatchID != nil && *existingBatchID != "" {
+				bid = *existingBatchID
+			}
+			batchID = &bid
+			if _, err := tx.Exec(ctx, `
+				UPDATE orders
+				SET batch_id = $1, updated_at = NOW()
+				WHERE id = $2 AND batch_id IS NULL`,
+				bid, existingOrderID,
+			); err != nil {
+				return AcceptResult{}, fmt.Errorf("set batch_id on existing order: %w", err)
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return AcceptResult{}, fmt.Errorf("lookup active order for batching: %w", err)
+		}
+	}
+
 	orderTag, err := tx.Exec(ctx, `
 		UPDATE orders
-		SET rider_id = $1, status = 'ASSIGNED', assigned_at = NOW(), updated_at = NOW()
+		SET rider_id = $1, status = 'ASSIGNED', assigned_at = NOW(), batch_id = $3, updated_at = NOW()
 		WHERE id = $2 AND status = 'READY' AND rider_id IS NULL`,
-		riderID, orderID,
+		riderID, orderID, batchID,
 	)
 	if err != nil {
 		return AcceptResult{}, fmt.Errorf("assign order: %w", err)
@@ -281,5 +317,11 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 		OrderStatus:  "ASSIGNED",
 		ActiveOrders: newActive,
 		RiderStatus:  newRiderStatus,
+		BatchID:      batchID,
 	}, nil
+}
+
+// GetZoneSurge returns the live supply/demand surge snapshot around (lat, lng) for admin ops visibility.
+func (s *Service) GetZoneSurge(ctx context.Context, lat, lng, radiusKm float64) (SurgeSnapshot, error) {
+	return ComputeZoneSurge(ctx, s.pool, s.locations, lat, lng, radiusKm, DefaultWorkerConfig().RetryBackoff)
 }

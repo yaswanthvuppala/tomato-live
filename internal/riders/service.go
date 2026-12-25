@@ -22,6 +22,7 @@ const (
 	StatusBusy      = "BUSY"
 
 	DefaultSnapshotSyncInterval = 60 * time.Second
+	DefaultStaleCheckInterval   = 15 * time.Second
 )
 
 var (
@@ -289,6 +290,128 @@ func (s *Service) FlushSnapshotsOnce(ctx context.Context) int {
 		flushed++
 	}
 	return flushed
+}
+
+// StartStaleRiderReaper periodically marks idle AVAILABLE riders silent for staleAfter
+// (in both Postgres last_seen_at and Redis heartbeat TTL) as OFFLINE.
+func (s *Service) StartStaleRiderReaper(ctx context.Context, interval, staleAfter time.Duration) {
+	if s.pool == nil || s.store == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultStaleCheckInterval
+	}
+	if staleAfter <= 0 {
+		staleAfter = AliveTTL
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := s.MarkStaleOfflineOnce(ctx, staleAfter); err != nil && ctx.Err() == nil {
+				slog.Warn("stale rider reaper sweep failed", "error", err)
+			}
+		}
+	}
+}
+
+// MarkStaleOfflineOnce flips idle AVAILABLE riders to OFFLINE only when BOTH Postgres
+// last_seen_at is older than staleAfter AND Redis rider:alive:<id> is missing.
+// Checking Redis prevents false offlines when a rider pinged recently before the 60s snapshot sync flushed.
+func (s *Service) MarkStaleOfflineOnce(ctx context.Context, staleAfter time.Duration) (int, error) {
+	if s.pool == nil || s.store == nil {
+		return 0, nil
+	}
+	if staleAfter <= 0 {
+		staleAfter = AliveTTL
+	}
+	cutoff := s.now().UTC().Add(-staleAfter)
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT id
+		FROM riders
+		WHERE status = 'AVAILABLE'
+		  AND active_orders = 0
+		  AND (last_seen_at IS NULL OR last_seen_at < $1)
+		LIMIT 500`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("query stale riders: %w", err)
+	}
+	var candidates []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan stale rider: %w", err)
+		}
+		candidates = append(candidates, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate stale riders: %w", err)
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+
+	alive, err := s.store.HasAliveKeys(ctx, candidates)
+	if err != nil {
+		return 0, fmt.Errorf("check redis heartbeats for stale riders: %w", err)
+	}
+
+	staleIDs := make([]string, 0, len(candidates))
+	for _, id := range candidates {
+		if !alive[id] {
+			staleIDs = append(staleIDs, id)
+		}
+	}
+	if len(staleIDs) == 0 {
+		return 0, nil
+	}
+
+	updatedRows, err := s.pool.Query(ctx, `
+		UPDATE riders
+		SET status = 'OFFLINE', updated_at = NOW()
+		WHERE id = ANY($1::uuid[])
+		  AND status = 'AVAILABLE'
+		  AND active_orders = 0
+		  AND (last_seen_at IS NULL OR last_seen_at < $2)
+		RETURNING id`,
+		staleIDs, cutoff,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("mark stale riders offline: %w", err)
+	}
+	var flipped []string
+	for updatedRows.Next() {
+		var id string
+		if err := updatedRows.Scan(&id); err != nil {
+			updatedRows.Close()
+			return 0, fmt.Errorf("scan offline rider id: %w", err)
+		}
+		flipped = append(flipped, id)
+	}
+	updatedRows.Close()
+	if err := updatedRows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate offline riders: %w", err)
+	}
+
+	for _, id := range flipped {
+		if err := s.store.SetOffline(ctx, id); err != nil {
+			slog.Warn("failed to evict stale rider from redis", "rider_id", id, "error", err)
+		}
+	}
+	if len(flipped) > 0 {
+		slog.Info("marked silent riders offline", "count", len(flipped), "stale_after", staleAfter)
+	}
+	return len(flipped), nil
 }
 
 func (s *Service) resolveOwner(ctx context.Context, riderID string) (string, error) {

@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -74,5 +75,36 @@ func TestValidateTransitionMatrix(t *testing.T) {
 				t.Fatalf("err = %v, want errors.Is(%v)", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestOrderMarshalJSONIncludesTotal(t *testing.T) {
+	order := Order{
+		ID:         "550e8400-e29b-41d4-a716-446655440000",
+		Status:     StatusPendingPayment,
+		TotalPaise: 59800,
+		Items:      []OrderItem{},
+	}
+
+	raw, err := json.Marshal(order)
+	if err != nil {
+		t.Fatalf("json.Marshal(order): %v", err)
+	}
+
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["id"] != order.ID {
+		t.Errorf("id = %v, want %s", decoded["id"], order.ID)
+	}
+	if decoded["status"] != StatusPendingPayment {
+		t.Errorf("status = %v, want %s", decoded["status"], StatusPendingPayment)
+	}
+	if decoded["total_paise"] != float64(59800) {
+		t.Errorf("total_paise = %v, want 59800", decoded["total_paise"])
+	}
+	if decoded["total"] != float64(59800) {
+		t.Errorf("total = %v, want 59800", decoded["total"])
 	}
 }

@@ -238,6 +238,7 @@ func TestDocsEndpoints(t *testing.T) {
 		"/api/riders/{id}/offers/{offerId}/reject:",
 		"/api/payments/webhook:",
 		"/api/support/ask:",
+		"/api/ops/surge:",
 	}
 	for _, p := range requiredPaths {
 		if !strings.Contains(spec, p) {

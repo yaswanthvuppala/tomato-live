@@ -412,3 +412,18 @@ For a single city doing **50,000 orders/day** (~0.58 orders/sec average, ~3–5 
 **Role split in Tomato Live:**
 - **Redis (ephemeral, non-durable):** `riders:geo` (`GEO` index), `rider:alive:<rider_id>` (60s TTL heartbeat), `rider:pos:<rider_id>` (120s position hash), `rider:active_orders:<rider_id>` (set + 30s warm sentinel), `rider:owner:<rider_id>` (600s ownership cache), async dispatch queue (`dispatch:queue` + `dispatch:retry`), and `order:track:<order_id>` Pub/Sub channel. Configured with `--save "" --appendonly no` because losing ephemeral GPS pings on restart heals within 5 seconds as riders ping again.
 - **PostgreSQL (durable source of truth):** `orders`, `riders` (status, capacity, `active_orders`, coarse milestone snapshots `last_lat`/`last_lng`/`last_seen_at`), `dispatch_offers`, `payments` (signed webhook `data.amount` uses **exact `int64` minor units / paise** matching `orders.total_paise` — never floats), `idempotency_keys`, `processed_webhooks`, and `order_status_history`.
+
+---
+
+## Additive Migration `002_surge_and_batching.sql`
+
+Adds optional, backwards-compatible telemetry and grouping columns for bonus surge-aware assignment and route-aware 2-order batching:
+
+| Table | Column | Type | Constraints / Default | Why Chosen | Supports |
+| --- | --- | --- | --- | --- | --- |
+| `dispatch_offers` | `surge_multiplier` | `DOUBLE PRECISION` | `NOT NULL DEFAULT 1.0`, `CHECK (surge_multiplier >= 1.0)` | Records the zone demand/supply multiplier active when the offer was created (`1.0`, `1.25`, `1.5`, `2.0`). | Bonus (Surge), Ops audit |
+| `dispatch_offers` | `detour_km` | `DOUBLE PRECISION` | `NULL`, `CHECK (detour_km IS NULL OR detour_km >= 0)` | Records added Haversine distance (km) imposed on the rider's first customer when batching a 2nd order (`NULL` for idle riders). | Bonus (Batching), Ops audit |
+| `orders` | `batch_id` | `UUID` | `NULL` | Links two orders batched onto a single rider route (set to the first order's `batch_id` or `id` inside `AcceptOffer`'s atomic transaction). | Bonus (Batching), M5/Ops |
+
+**New Partial Index:**
+- `idx_orders_batch_id` on `orders (batch_id) WHERE batch_id IS NOT NULL` — accelerates ops/tracking lookups for batched order pairs without indexing unbatched orders.

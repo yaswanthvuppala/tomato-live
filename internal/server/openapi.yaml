@@ -237,6 +237,10 @@ components:
           type: string
           enum: [PENDING_PAYMENT, PLACED, ACCEPTED, READY, ASSIGNED, PICKED_UP, DELIVERED, CANCELLED]
         total_paise: { type: integer, format: int64 }
+        total:
+          type: integer
+          format: int64
+          description: Alias of total_paise in exact minor units (paise).
         delivery_lat: { type: number }
         delivery_lng: { type: number }
         delivery_address: { type: string }
@@ -308,6 +312,18 @@ components:
               delivery_lng: { type: number }
               delivery_address: { type: string }
               restaurant_name: { type: string }
+              surge_multiplier: { type: number }
+              detour_km: { type: number, nullable: true }
+    SurgeSnapshot:
+      type: object
+      properties:
+        zone: { type: string }
+        demand_ready_orders: { type: integer }
+        supply_available_riders: { type: integer }
+        ratio: { type: number }
+        multiplier: { type: number }
+        effective_start_radius_km: { type: number }
+        effective_retry_seconds: { type: integer }
     DelayClassification:
       type: object
       required: [primary_reason, stage_durations_sec, offer_attempts, expired_offers]
@@ -813,3 +829,31 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429": { description: Rate limited (code RATE_LIMITED; includes Retry-After and X-RateLimit-* headers) }
+  /api/ops/surge:
+    get:
+      tags: [Dispatch]
+      summary: Inspect live zone demand/supply surge multiplier (admin-only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema: { type: number, minimum: -90, maximum: 90 }
+        - name: lng
+          in: query
+          required: true
+          schema: { type: number, minimum: -180, maximum: 180 }
+        - name: radius_km
+          in: query
+          required: false
+          schema: { type: number, default: 3, maximum: 25 }
+      responses:
+        "200":
+          description: Live surge snapshot
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SurgeSnapshot" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }

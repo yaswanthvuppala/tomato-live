@@ -16,7 +16,7 @@ import (
 
 const pgErrUniqueViolation = "23505"
 
-// WorkerConfig tunes dispatch search radii, offer expiry, retry backoff, and reaper cadence.
+// WorkerConfig tunes dispatch search radii, offer expiry, retry backoff, reaper cadence, and batching.
 type WorkerConfig struct {
 	RadiiKm          []float64
 	OfferTTL         time.Duration
@@ -24,6 +24,7 @@ type WorkerConfig struct {
 	PopTimeout       time.Duration
 	ReaperInterval   time.Duration
 	ReaperBatchLimit int
+	Batch            BatchConfig
 }
 
 // DefaultWorkerConfig returns production defaults for single-city dispatch.
@@ -35,6 +36,7 @@ func DefaultWorkerConfig() WorkerConfig {
 		PopTimeout:       2 * time.Second,
 		ReaperInterval:   1 * time.Second,
 		ReaperBatchLimit: 50,
+		Batch:            DefaultBatchConfig(),
 	}
 }
 
@@ -66,6 +68,9 @@ func NewWorker(pool *pgxpool.Pool, locations riders.LocationStore, queue *RedisQ
 	}
 	if cfg.ReaperBatchLimit <= 0 {
 		cfg.ReaperBatchLimit = def.ReaperBatchLimit
+	}
+	if cfg.Batch.MaxPickupKm <= 0 {
+		cfg.Batch = def.Batch
 	}
 	return &Worker{
 		pool:      pool,
@@ -117,18 +122,18 @@ func (w *Worker) StartWorker(ctx context.Context) {
 	}
 }
 
-// DispatchOnce runs a single match-and-offer attempt for orderID.
+// DispatchOnce runs a single surge- and batch-aware match-and-offer attempt for orderID.
 func (w *Worker) DispatchOnce(ctx context.Context, orderID string) error {
 	var status string
 	var riderID *string
-	var restLat, restLng float64
+	var restLat, restLng, delLat, delLng float64
 	err := w.pool.QueryRow(ctx, `
-		SELECT o.status, o.rider_id, rest.lat, rest.lng
+		SELECT o.status, o.rider_id, rest.lat, rest.lng, o.delivery_lat, o.delivery_lng
 		FROM orders o
 		JOIN restaurants rest ON rest.id = o.restaurant_id
 		WHERE o.id = $1`,
 		orderID,
-	).Scan(&status, &riderID, &restLat, &restLng)
+	).Scan(&status, &riderID, &restLat, &restLng, &delLat, &delLng)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
@@ -158,16 +163,38 @@ func (w *Worker) DispatchOnce(ctx context.Context, orderID string) error {
 		return err
 	}
 
-	chosenRiderID, err := w.findNearestEligibleRider(ctx, restLat, restLng, excludeIDs)
+	surge, err := ComputeZoneSurge(ctx, w.pool, w.locations, restLat, restLng, w.cfg.RadiiKm[0], w.cfg.RetryBackoff)
+	if err != nil {
+		slog.Warn("zone surge lookup failed, using baseline", "order_id", orderID, "error", err)
+		surge = ComputeSurge(1, 1, w.cfg.RetryBackoff)
+	}
+
+	candidateStop := RouteStop{
+		OrderID:     orderID,
+		Status:      status,
+		RestLat:     restLat,
+		RestLng:     restLng,
+		DeliveryLat: delLat,
+		DeliveryLng: delLng,
+	}
+
+	chosen, err := w.findBestEligibleRider(ctx, candidateStop, excludeIDs, surge)
 	if err != nil {
 		return err
 	}
-	if chosenRiderID == "" {
-		slog.Info("no eligible rider available, scheduling retry", "order_id", orderID, "backoff", w.cfg.RetryBackoff)
-		return w.queue.ScheduleRetry(ctx, orderID, w.cfg.RetryBackoff)
+	if chosen.riderID == "" {
+		slog.Info("no eligible rider available, scheduling retry",
+			"order_id", orderID, "backoff", surge.EffectiveRetryBackoff, "surge_multiplier", surge.Multiplier)
+		return w.queue.ScheduleRetry(ctx, orderID, surge.EffectiveRetryBackoff)
 	}
 
-	return w.createOffer(ctx, orderID, chosenRiderID)
+	return w.createOffer(ctx, orderID, chosen.riderID, surge.Multiplier, chosen.detourKm)
+}
+
+type riderCandidate struct {
+	riderID  string
+	score    float64
+	detourKm *float64
 }
 
 func (w *Worker) loadExcludedRiders(ctx context.Context, orderID string) ([]string, error) {
@@ -196,11 +223,68 @@ func (w *Worker) loadExcludedRiders(ctx context.Context, orderID string) ([]stri
 	return excluded, nil
 }
 
-func (w *Worker) findNearestEligibleRider(ctx context.Context, lat, lng float64, excludeIDs []string) (string, error) {
-	for _, radiusKm := range w.cfg.RadiiKm {
-		nearby, err := w.locations.NearbyAvailable(ctx, lat, lng, radiusKm, excludeIDs)
+func (w *Worker) loadActiveAssignedOrders(ctx context.Context, riderIDs []string) (map[string]RouteStop, error) {
+	result := make(map[string]RouteStop, len(riderIDs))
+	if len(riderIDs) == 0 {
+		return result, nil
+	}
+	rows, err := w.pool.Query(ctx, `
+		SELECT o.rider_id, o.id, o.status, rest.lat, rest.lng, o.delivery_lat, o.delivery_lng
+		FROM orders o
+		JOIN restaurants rest ON rest.id = o.restaurant_id
+		WHERE o.rider_id = ANY($1::uuid[]) AND o.status IN ('ASSIGNED', 'PICKED_UP')
+		ORDER BY o.assigned_at ASC NULLS LAST`,
+		riderIDs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load active orders for batching: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var rid string
+		var stop RouteStop
+		if err := rows.Scan(&rid, &stop.OrderID, &stop.Status, &stop.RestLat, &stop.RestLng, &stop.DeliveryLat, &stop.DeliveryLng); err != nil {
+			return nil, fmt.Errorf("scan active order for batching: %w", err)
+		}
+		if _, exists := result[rid]; !exists {
+			result[rid] = stop
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active orders for batching: %w", err)
+	}
+	return result, nil
+}
+
+func (w *Worker) searchRadiiForSurge(startRadius float64) []float64 {
+	if startRadius <= 0 {
+		return w.cfg.RadiiKm
+	}
+	radii := make([]float64, 0, len(w.cfg.RadiiKm)+1)
+	seen := make(map[float64]bool, len(w.cfg.RadiiKm)+1)
+	for _, r := range w.cfg.RadiiKm {
+		if r < startRadius {
+			continue
+		}
+		if !seen[r] {
+			seen[r] = true
+			radii = append(radii, r)
+		}
+	}
+	if len(radii) == 0 {
+		return w.cfg.RadiiKm
+	}
+	return radii
+}
+
+func (w *Worker) findBestEligibleRider(ctx context.Context, candidate RouteStop, excludeIDs []string, surge SurgeSnapshot) (riderCandidate, error) {
+	radii := w.searchRadiiForSurge(surge.EffectiveStartRadiusKm)
+
+	for _, radiusKm := range radii {
+		nearby, err := w.locations.NearbyAvailable(ctx, candidate.RestLat, candidate.RestLng, radiusKm, excludeIDs)
 		if err != nil {
-			return "", fmt.Errorf("nearby search (radius=%.1fkm): %w", radiusKm, err)
+			return riderCandidate{}, fmt.Errorf("nearby search (radius=%.1fkm): %w", radiusKm, err)
 		}
 		if len(nearby) == 0 {
 			continue
@@ -211,41 +295,97 @@ func (w *Worker) findNearestEligibleRider(ctx context.Context, lat, lng float64,
 			ids[i] = nr.RiderID
 		}
 
+		type riderLoad struct {
+			activeOrders int
+			capacity     int
+		}
 		// Cross-check authoritative durable state in PostgreSQL.
 		rows, err := w.pool.Query(ctx, `
-			SELECT id
+			SELECT id, active_orders, capacity
 			FROM riders
 			WHERE id = ANY($1::uuid[]) AND status = 'AVAILABLE' AND active_orders < capacity`,
 			ids,
 		)
 		if err != nil {
-			return "", fmt.Errorf("cross-check eligible riders: %w", err)
+			return riderCandidate{}, fmt.Errorf("cross-check eligible riders: %w", err)
 		}
-		eligible := make(map[string]bool, len(ids))
+		eligible := make(map[string]riderLoad, len(ids))
+		var partiallyLoaded []string
 		for rows.Next() {
 			var id string
-			if err := rows.Scan(&id); err != nil {
+			var load riderLoad
+			if err := rows.Scan(&id, &load.activeOrders, &load.capacity); err != nil {
 				rows.Close()
-				return "", fmt.Errorf("scan eligible rider: %w", err)
+				return riderCandidate{}, fmt.Errorf("scan eligible rider: %w", err)
 			}
-			eligible[id] = true
+			eligible[id] = load
+			if load.activeOrders == 1 && w.cfg.Batch.Enabled {
+				partiallyLoaded = append(partiallyLoaded, id)
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return "", fmt.Errorf("iterate eligible riders: %w", err)
+			return riderCandidate{}, fmt.Errorf("iterate eligible riders: %w", err)
+		}
+		if len(eligible) == 0 {
+			continue
 		}
 
-		// Preserve Redis GEOSEARCH ascending distance ordering.
-		for _, nr := range nearby {
-			if eligible[nr.RiderID] {
-				return nr.RiderID, nil
+		activeOrdersMap := map[string]RouteStop{}
+		if len(partiallyLoaded) > 0 {
+			activeOrdersMap, err = w.loadActiveAssignedOrders(ctx, partiallyLoaded)
+			if err != nil {
+				return riderCandidate{}, err
 			}
 		}
+
+		var best riderCandidate
+		found := false
+		for _, nr := range nearby {
+			load, ok := eligible[nr.RiderID]
+			if !ok {
+				continue
+			}
+
+			var detourPtr *float64
+			if load.activeOrders > 0 {
+				// Route-aware 2-order batching only evaluates riders with 1 active ASSIGNED order.
+				if load.activeOrders >= 2 || !w.cfg.Batch.Enabled {
+					continue
+				}
+				activeStop, hasStop := activeOrdersMap[nr.RiderID]
+				if !hasStop {
+					continue
+				}
+				eval, compatible := EvaluateBatch(nr.Lat, nr.Lng, activeStop, candidate, w.cfg.Batch)
+				if !compatible {
+					continue
+				}
+				d := eval.DetourKm
+				detourPtr = &d
+			}
+
+			score := ScoreCandidate(nr.DistanceKm, load.activeOrders, surge.Multiplier, detourPtr, w.cfg.Batch.BonusKm)
+			if !found || score < best.score {
+				best = riderCandidate{
+					riderID:  nr.RiderID,
+					score:    score,
+					detourKm: detourPtr,
+				}
+				found = true
+			}
+		}
+		if found {
+			return best, nil
+		}
 	}
-	return "", nil
+	return riderCandidate{}, nil
 }
 
-func (w *Worker) createOffer(ctx context.Context, orderID, riderID string) error {
+func (w *Worker) createOffer(ctx context.Context, orderID, riderID string, surgeMultiplier float64, detourKm *float64) error {
+	if surgeMultiplier < 1.0 {
+		surgeMultiplier = 1.0
+	}
 	tx, err := w.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin create offer tx: %w", err)
@@ -279,10 +419,10 @@ func (w *Worker) createOffer(ctx context.Context, orderID, riderID string) error
 	ttlSeconds := w.cfg.OfferTTL.Seconds()
 	var offerID string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO dispatch_offers (order_id, rider_id, attempt_number, status, offered_at, expires_at)
-		VALUES ($1, $2, $3, 'PENDING', NOW(), NOW() + ($4 * INTERVAL '1 second'))
+		INSERT INTO dispatch_offers (order_id, rider_id, attempt_number, status, offered_at, expires_at, surge_multiplier, detour_km)
+		VALUES ($1, $2, $3, 'PENDING', NOW(), NOW() + ($4 * INTERVAL '1 second'), $5, $6)
 		RETURNING id`,
-		orderID, riderID, nextAttempt, ttlSeconds,
+		orderID, riderID, nextAttempt, ttlSeconds, surgeMultiplier, detourKm,
 	).Scan(&offerID)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -295,7 +435,9 @@ func (w *Worker) createOffer(ctx context.Context, orderID, riderID string) error
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit create offer tx: %w", err)
 	}
-	slog.Info("dispatch offer created", "offer_id", offerID, "order_id", orderID, "rider_id", riderID, "attempt", nextAttempt)
+	slog.Info("dispatch offer created",
+		"offer_id", offerID, "order_id", orderID, "rider_id", riderID,
+		"attempt", nextAttempt, "surge_multiplier", surgeMultiplier, "detour_km", detourKm)
 	return nil
 }
 

@@ -23,6 +23,19 @@ const (
 	defaultAvgSpeedKmh         = 22.0
 	defaultLLMBaseURL          = "https://api.openai.com/v1/chat/completions"
 	defaultLLMModel            = "gpt-4o-mini"
+
+	defaultRateLimitEnabled      = true
+	defaultRateLimitAuthPerMin   = 20
+	defaultRateLimitOrdersPerMin = 30
+	defaultRateLimitLocPerMin    = 30
+	defaultRateLimitSupportPM    = 20
+	defaultRateLimitTrackPerMin  = 10
+
+	defaultEnableBatching      = true
+	defaultMaxBatchPickupKm    = 1.5
+	defaultMaxBatchDetourKm    = 2.0
+	defaultMaxBatchExtraETASec = 600
+	defaultBatchBonusKm        = 0.5
 )
 
 // Config holds all validated runtime configuration for Tomato Live.
@@ -46,6 +59,19 @@ type Config struct {
 	DBMaxConnLifetime   time.Duration
 	DBMaxConnIdleTime   time.Duration
 	DBHealthCheckPeriod time.Duration
+
+	RateLimitEnabled        bool
+	RateLimitAuthPerMin     int
+	RateLimitOrdersPerMin   int
+	RateLimitLocationPerMin int
+	RateLimitSupportPerMin  int
+	RateLimitTrackPerMin    int
+
+	EnableBatching      bool
+	MaxBatchPickupKm    float64
+	MaxBatchDetourKm    float64
+	MaxBatchExtraETASec int
+	BatchBonusKm        float64
 }
 
 // Load reads an optional .env file (without overriding existing process env vars)
@@ -70,6 +96,19 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 		DBMaxConnLifetime:   defaultDBMaxConnLifetime,
 		DBMaxConnIdleTime:   defaultDBMaxConnIdleTime,
 		DBHealthCheckPeriod: defaultDBHealthCheckPeriod,
+
+		RateLimitEnabled:        defaultRateLimitEnabled,
+		RateLimitAuthPerMin:     defaultRateLimitAuthPerMin,
+		RateLimitOrdersPerMin:   defaultRateLimitOrdersPerMin,
+		RateLimitLocationPerMin: defaultRateLimitLocPerMin,
+		RateLimitSupportPerMin:  defaultRateLimitSupportPM,
+		RateLimitTrackPerMin:    defaultRateLimitTrackPerMin,
+
+		EnableBatching:      defaultEnableBatching,
+		MaxBatchPickupKm:    defaultMaxBatchPickupKm,
+		MaxBatchDetourKm:    defaultMaxBatchDetourKm,
+		MaxBatchExtraETASec: defaultMaxBatchExtraETASec,
+		BatchBonusKm:        defaultBatchBonusKm,
 	}
 
 	if v, ok := lookupTrimmed(lookup, "APP_ENV"); ok {
@@ -184,6 +223,60 @@ func load(lookup func(string) (string, bool)) (Config, error) {
 		cfg.DBHealthCheckPeriod = v
 	}
 
+	if v, ok := lookupTrimmed(lookup, "RATE_LIMIT_ENABLED"); ok {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("RATE_LIMIT_ENABLED must be a boolean, got %q", v))
+		} else {
+			cfg.RateLimitEnabled = enabled
+		}
+	}
+	for _, item := range []struct {
+		key string
+		dst *int
+	}{
+		{"RATE_LIMIT_AUTH_PER_MIN", &cfg.RateLimitAuthPerMin},
+		{"RATE_LIMIT_ORDERS_PER_MIN", &cfg.RateLimitOrdersPerMin},
+		{"RATE_LIMIT_LOCATION_PER_MIN", &cfg.RateLimitLocationPerMin},
+		{"RATE_LIMIT_SUPPORT_PER_MIN", &cfg.RateLimitSupportPerMin},
+		{"RATE_LIMIT_TRACK_PER_MIN", &cfg.RateLimitTrackPerMin},
+	} {
+		if v, err := parsePositiveIntEnv(lookup, item.key, *item.dst); err != nil {
+			errs = append(errs, err)
+		} else {
+			*item.dst = v
+		}
+	}
+
+	if v, ok := lookupTrimmed(lookup, "ENABLE_BATCHING"); ok {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("ENABLE_BATCHING must be a boolean, got %q", v))
+		} else {
+			cfg.EnableBatching = enabled
+		}
+	}
+	if v, err := parsePositiveFloatEnv(lookup, "MAX_BATCH_PICKUP_KM", cfg.MaxBatchPickupKm); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.MaxBatchPickupKm = v
+	}
+	if v, err := parsePositiveFloatEnv(lookup, "MAX_BATCH_DETOUR_KM", cfg.MaxBatchDetourKm); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.MaxBatchDetourKm = v
+	}
+	if v, err := parsePositiveIntEnv(lookup, "MAX_BATCH_EXTRA_ETA_SEC", cfg.MaxBatchExtraETASec); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.MaxBatchExtraETASec = v
+	}
+	if v, err := parseNonNegativeFloatEnv(lookup, "BATCH_BONUS_KM", cfg.BatchBonusKm); err != nil {
+		errs = append(errs, err)
+	} else {
+		cfg.BatchBonusKm = v
+	}
+
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -237,4 +330,40 @@ func parseDurationEnv(lookup func(string) (string, bool), key string, fallback t
 		return 0, fmt.Errorf("%s must be a positive duration (e.g. 30s, 15m, 1h), got %q", key, v)
 	}
 	return d, nil
+}
+
+func parsePositiveIntEnv(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	v, ok := lookupTrimmed(lookup, key)
+	if !ok {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, v)
+	}
+	return n, nil
+}
+
+func parsePositiveFloatEnv(lookup func(string) (string, bool), key string, fallback float64) (float64, error) {
+	v, ok := lookupTrimmed(lookup, key)
+	if !ok {
+		return fallback, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f <= 0 {
+		return 0, fmt.Errorf("%s must be a positive number, got %q", key, v)
+	}
+	return f, nil
+}
+
+func parseNonNegativeFloatEnv(lookup func(string) (string, bool), key string, fallback float64) (float64, error) {
+	v, ok := lookupTrimmed(lookup, key)
+	if !ok {
+		return fallback, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("%s must be >= 0, got %q", key, v)
+	}
+	return f, nil
 }

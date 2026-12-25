@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"time"
 
 	"tomato-live/internal/auth"
 	"tomato-live/internal/database"
@@ -13,6 +14,17 @@ import (
 func (s *Server) RegisterRoutes() http.Handler {
 	mux := http.NewServeMux()
 
+	var limiter RateLimiter
+	if s.cfg.RateLimitEnabled {
+		limiter = s.rateLimiter
+	}
+	rl := func(bucket string, limit int, keyFn func(*http.Request) string, next http.Handler) http.Handler {
+		if limiter == nil || limit <= 0 {
+			return next
+		}
+		return rateLimitMiddleware(limiter, bucket, limit, time.Minute, keyFn)(next)
+	}
+
 	// Exact root match ("GET /{$}") so unknown paths return 404 instead of 200.
 	mux.HandleFunc("GET /{$}", s.HelloWorldHandler)
 	mux.HandleFunc("GET /health", s.healthHandler)
@@ -20,8 +32,8 @@ func (s *Server) RegisterRoutes() http.Handler {
 	mux.HandleFunc("GET /docs/openapi.yaml", s.HandleOpenAPISpec)
 
 	if s.authSvc != nil && s.jwtSigner != nil {
-		mux.HandleFunc("POST /api/auth/register", s.authSvc.HandleRegister)
-		mux.HandleFunc("POST /api/auth/login", s.authSvc.HandleLogin)
+		mux.Handle("POST /api/auth/register", rl("auth", s.cfg.RateLimitAuthPerMin, clientIPKey, http.HandlerFunc(s.authSvc.HandleRegister)))
+		mux.Handle("POST /api/auth/login", rl("auth", s.cfg.RateLimitAuthPerMin, clientIPKey, http.HandlerFunc(s.authSvc.HandleLogin)))
 
 		if s.cfg.EnableEvalHooks {
 			mux.HandleFunc("POST /api/eval/actors", s.authSvc.HandleEvalActors)
@@ -53,7 +65,7 @@ func (s *Server) RegisterRoutes() http.Handler {
 		mux.Handle("POST /api/orders",
 			auth.RequireAuth(s.jwtSigner,
 				auth.RequireRole(auth.RoleCustomer)(
-					http.HandlerFunc(s.ordersSvc.HandleCreateOrder),
+					rl("orders", s.cfg.RateLimitOrdersPerMin, userOrIPKey, http.HandlerFunc(s.ordersSvc.HandleCreateOrder)),
 				),
 			),
 		)
@@ -79,7 +91,7 @@ func (s *Server) RegisterRoutes() http.Handler {
 		mux.Handle("POST /api/riders/{id}/location",
 			auth.RequireAuth(s.jwtSigner,
 				auth.RequireRole(auth.RoleRider)(
-					http.HandlerFunc(s.ridersSvc.HandleUpdateLocation),
+					rl("location", s.cfg.RateLimitLocationPerMin, riderOrIPKey, http.HandlerFunc(s.ridersSvc.HandleUpdateLocation)),
 				),
 			),
 		)
@@ -107,22 +119,33 @@ func (s *Server) RegisterRoutes() http.Handler {
 				),
 			),
 		)
+		mux.Handle("GET /api/ops/surge",
+			auth.RequireAuth(s.jwtSigner,
+				auth.RequireRole(auth.RoleAdmin)(
+					http.HandlerFunc(s.dispatchSvc.HandleGetSurge),
+				),
+			),
+		)
 	}
 
 	if s.trackingSvc != nil && s.jwtSigner != nil {
 		mux.Handle("GET /api/orders/{id}/track",
-			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.trackingSvc.HandleTrackOrder)),
+			auth.RequireAuth(s.jwtSigner,
+				rl("track", s.cfg.RateLimitTrackPerMin, userOrIPKey, http.HandlerFunc(s.trackingSvc.HandleTrackOrder)),
+			),
 		)
 	}
 
 	if s.paymentsSvc != nil {
-		// Exact locked webhook path: authenticated strictly by raw-body HMAC X-Signature (NO JWT).
+		// Exact locked webhook path: authenticated strictly by raw-body HMAC X-Signature (NO JWT, NO rate limit).
 		mux.HandleFunc("POST /api/payments/webhook", s.paymentsSvc.HandleWebhook)
 	}
 
 	if s.supportSvc != nil && s.jwtSigner != nil {
 		mux.Handle("POST /api/support/ask",
-			auth.RequireAuth(s.jwtSigner, http.HandlerFunc(s.supportSvc.HandleAsk)),
+			auth.RequireAuth(s.jwtSigner,
+				rl("support", s.cfg.RateLimitSupportPerMin, userOrIPKey, http.HandlerFunc(s.supportSvc.HandleAsk)),
+			),
 		)
 	}
 
@@ -135,7 +158,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
 		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Signature, X-Request-ID")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, X-Idempotent-Replay")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, X-Idempotent-Replay, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After")
 		w.Header().Set("Access-Control-Allow-Credentials", "false")
 
 		if r.Method == http.MethodOptions {

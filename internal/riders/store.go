@@ -57,6 +57,7 @@ type NearbyRider struct {
 type LocationStore interface {
 	SaveLocation(ctx context.Context, riderID string, ping LocationPing, now time.Time) error
 	SetOffline(ctx context.Context, riderID string) error
+	HasAliveKeys(ctx context.Context, riderIDs []string) (map[string]bool, error)
 	NearbyAvailable(ctx context.Context, lat, lng, radiusKm float64, excludeIDs []string) ([]NearbyRider, error)
 	AddActiveOrder(ctx context.Context, riderID, orderID string) error
 	RemoveActiveOrder(ctx context.Context, riderID, orderID string) error
@@ -116,6 +117,28 @@ func (s *RedisLocationStore) SetOffline(ctx context.Context, riderID string) err
 		return fmt.Errorf("redis set offline pipeline: %w", err)
 	}
 	return nil
+}
+
+// HasAliveKeys checks which riders currently have an active rider:alive:<id> TTL key via a single MGET.
+func (s *RedisLocationStore) HasAliveKeys(ctx context.Context, riderIDs []string) (map[string]bool, error) {
+	alive := make(map[string]bool, len(riderIDs))
+	if len(riderIDs) == 0 {
+		return alive, nil
+	}
+	keys := make([]string, len(riderIDs))
+	for i, id := range riderIDs {
+		keys[i] = AliveKey(id)
+	}
+	vals, err := s.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("redis mget alive keys: %w", err)
+	}
+	for i, id := range riderIDs {
+		if i < len(vals) && vals[i] != nil {
+			alive[id] = true
+		}
+	}
+	return alive, nil
 }
 
 // NearbyAvailable runs GEOSEARCH sorted ascending by distance, excludes specified rider IDs,

@@ -509,3 +509,43 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8081/api/payments/webhook"
 | `internal/dispatch/leak_test.go` | `TestWorkerAndReaperNoGoroutineLeakIntegration` | Asserts `runtime.NumGoroutine()` returns to baseline after cancelling `StartWorker` and `StartReaper`. *(Optional production profiling: run `net/http/pprof` on a private localhost-only admin port such as `127.0.0.1:6060` — never on the public API mux.)* |
 | `tests/load/dispatch.js` | k6 scenarios | Drives 100 riders sending 5s pings, 300 orders over 2 min w/ `Idempotency-Key` retries, signed `payment.succeeded` webhooks (`k6/crypto`), `POST /status` (`READY`), offer polling, and concurrent duplicate accept races. |
 | `tests/load/verify_invariants.sql` | `DO $$ ... $$` | Fails loudly with `RAISE EXCEPTION` if any duplicate `ACCEPTED`, multi-`PENDING`, rider capacity breach, illegal history transition, duplicate payment, or duplicate webhook exists. |
+
+---
+
+## Missing Requirements, Hardening & Bonus Challenges (Rate Limiting, Surge, Batching)
+
+### Summary of Changes
+
+1. **Contract & Invariant Hardening**
+   - **`(Order).MarshalJSON` (`internal/orders/service.go`)**: Emits both `total_paise` and `total` (exact minor-unit integer paise) on every order response (`POST /api/orders`, idempotent replays, `GET /api/orders/:id`, `POST /api/orders/:id/status`) using a local `type orderAlias Order` to avoid infinite recursion while guaranteeing zero missed serialization sites.
+   - **M6 Payment Gate (`internal/orders/service.go`, `internal/orders/handler.go`)**: Inside `TransitionOrderStatus`, transitioning to `ACCEPTED` locks `payments` (`SELECT status FROM payments WHERE order_id = $1 FOR UPDATE`) **before** updating `orders`, matching `internal/payments/webhook.go` (`payments -> orders`) to prevent deadlocks. Returns `409 PAYMENT_REQUIRED` unless `payments.status == 'SUCCEEDED'`.
+   - **M3 Silent-Rider Postgres Sync (`internal/riders/store.go`, `internal/riders/service.go`, `cmd/api/main.go`)**: `MarkStaleOfflineOnce` queries idle `AVAILABLE` riders (`active_orders = 0`) whose `last_seen_at` is older than 60s, double-checks Redis `MGET rider:alive:<id>` via `HasAliveKeys` (preventing false offlines when a ping landed before the 60s snapshot flush), then flips stale rows to `OFFLINE` in Postgres and calls `SetOffline` in Redis. Runs every 15s via `StartStaleRiderReaper` under the main `sync.WaitGroup`.
+   - **Docs & OpenAPI**: Replaced boilerplate `README.md` with full setup, endpoint catalog, and explicit SSE protocol documentation (`event: snapshot`, `event: update`, `: keepalive`). Updated both `internal/server/openapi.yaml` and `openapi.json` with `total`, `surge_multiplier`, `detour_km`, `429 RATE_LIMITED`, and `GET /api/ops/surge`.
+
+2. **Bonus 1 — Rate Limiting (`internal/server/ratelimit.go`)**
+   - **`RedisRateLimiter.Allow`**: Uses an atomic Lua script (`INCR` + conditional `PEXPIRE` on `current == 1` or `pttl < 0`) so concurrent callers never race between increment and TTL assignment.
+   - **`MemoryRateLimiter.Allow`**: Mutex-guarded in-process fixed-window fallback used in Redis-less tests, with opportunistic expired-key cleanup above 4096 keys.
+   - **`rateLimitMiddleware`**: Sets `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After` on `429 RATE_LIMITED`. Fails open on transient Redis errors so a cache hiccup never blocks orders.
+   - **Exemptions**: `/health`, `/docs`, `/docs/openapi.yaml`, `/api/eval/actors`, and `/api/payments/webhook` (HMAC-verified retries must never be throttled).
+
+3. **Bonus 2 — Surge-Aware Assignment (`internal/dispatch/surge.go`, `migrations/002_surge_and_batching.sql`)**
+   - **`ZoneKey(lat, lng)`**: Maps coordinates into deterministic `0.02°` (~2.2 km) cells without requiring PostGIS.
+   - **`ComputeSurge(demand, supply, baseRetry)`**: Computes `ratio = demand / max(supply, 1)` and assigns `1.0×` (≤1.0), `1.25×` (>1.0), `1.5×` (>2.0, start radius `5 km`, retry `3s`), or `2.0×` (>3.0, start radius `7 km`, retry `2s`).
+   - **`ScoreCandidate(distanceKm, activeOrders, surgeMultiplier, detourKm, batchBonusKm)`**: Ranks eligible riders (lower is better), penalizing loaded riders during surge so work spreads across idle riders unless a batch has minimal detour.
+   - **`ComputeZoneSurge` & `GET /api/ops/surge`**: Admin-only ops endpoint reporting live zone demand/supply and effective parameters.
+
+4. **Bonus 3 — Route-Aware 2-Order Batching (`internal/dispatch/batching.go`, `internal/dispatch/worker.go`, `internal/dispatch/service.go`)**
+   - **`EvaluateBatch`**: Reuses `tracking.HaversineDistanceKm` and `tracking.ComputeETASeconds`. Requires `active.Status == "ASSIGNED"`, pickup distance `<= 1.5 km`, evaluates both pickup and dropoff sequences (`active_first` vs `candidate_first`), and rejects if **either** customer's added distance (`max(activeExtraKm, candExtraKm)`) exceeds `2.0 km` or added ETA exceeds `600s`.
+   - **`findBestEligibleRider`**: Cross-checks Postgres `status = 'AVAILABLE' AND active_orders < capacity`, batch-loads active orders in a single SQL query for riders with `active_orders == 1`, and persists `surge_multiplier` + `detour_km` on `dispatch_offers`.
+   - **`AcceptOffer`**: Preserves exact lock order `riders -> dispatch_offers -> orders`. When `activeOrders == 1`, links both orders via a shared `orders.batch_id` inside the same atomic transaction.
+
+### Walkthrough Q&A
+
+1. **Why check `payments` with `FOR UPDATE` before updating `orders` in `TransitionOrderStatus`?**
+   Because `internal/payments/webhook.go` updates `payments` before updating `orders`. Locking `payments -> orders` in both transactions prevents a cycle in the Postgres wait-for graph (deadlock) when a webhook and a manual status call arrive simultaneously.
+2. **Why does `MarkStaleOfflineOnce` check Redis `rider:alive:<id>` before marking a Postgres rider `OFFLINE`?**
+   Because high-frequency 5s pings only flush `riders.last_seen_at` to Postgres every 60s. A rider actively pinging could briefly have a stale Postgres timestamp; checking `MGET rider:alive:<id>` ensures we never kick an active rider offline.
+3. **Why does the rate limiter use a Redis Lua script instead of `INCR` followed by `EXPIRE`?**
+   Two separate commands leave a crash/timeout window where `INCR` succeeds and `EXPIRE` never runs, permanently locking out that key. Executing both inside a Lua script makes the increment-and-TTL transition atomic on Redis's single-threaded event loop.
+4. **Can batching or surge ever cause double-assignment or capacity overflow?**
+   No. Surge and batching only change *candidate selection* inside the background worker. Final assignment still goes through `AcceptOffer`'s single atomic transaction with `riders -> dispatch_offers -> orders` locking, `active_orders < capacity`, conditional `UPDATE ... WHERE`, partial unique indexes on `dispatch_offers`, and `CHECK (active_orders <= capacity)`.

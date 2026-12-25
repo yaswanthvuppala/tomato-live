@@ -46,6 +46,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DBMaxConnLifetime != time.Hour || cfg.DBMaxConnIdleTime != 15*time.Minute || cfg.DBHealthCheckPeriod != 30*time.Second {
 		t.Errorf("unexpected pool durations: %+v", cfg)
 	}
+	if !cfg.RateLimitEnabled || cfg.RateLimitAuthPerMin != 20 || cfg.RateLimitOrdersPerMin != 30 || cfg.RateLimitLocationPerMin != 30 || cfg.RateLimitSupportPerMin != 20 || cfg.RateLimitTrackPerMin != 10 {
+		t.Errorf("unexpected rate limit defaults: %+v", cfg)
+	}
+	if !cfg.EnableBatching || cfg.MaxBatchPickupKm != 1.5 || cfg.MaxBatchDetourKm != 2.0 || cfg.MaxBatchExtraETASec != 600 || cfg.BatchBonusKm != 0.5 {
+		t.Errorf("unexpected batching defaults: %+v", cfg)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -113,6 +119,11 @@ func TestLoadInvalidValues(t *testing.T) {
 		{"zero avg speed", "AVG_SPEED_KMH", "0", "AVG_SPEED_KMH"},
 		{"negative avg speed", "AVG_SPEED_KMH", "-12", "AVG_SPEED_KMH"},
 		{"invalid avg speed", "AVG_SPEED_KMH", "fast", "AVG_SPEED_KMH"},
+		{"invalid rate limit bool", "RATE_LIMIT_ENABLED", "yep", "RATE_LIMIT_ENABLED"},
+		{"zero auth rate limit", "RATE_LIMIT_AUTH_PER_MIN", "0", "RATE_LIMIT_AUTH_PER_MIN"},
+		{"negative batch pickup", "MAX_BATCH_PICKUP_KM", "-1", "MAX_BATCH_PICKUP_KM"},
+		{"zero batch detour", "MAX_BATCH_DETOUR_KM", "0", "MAX_BATCH_DETOUR_KM"},
+		{"negative batch bonus", "BATCH_BONUS_KM", "-0.1", "BATCH_BONUS_KM"},
 	}
 
 	for _, tc := range tests {

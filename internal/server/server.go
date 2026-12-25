@@ -48,6 +48,7 @@ type Server struct {
 	trackingSvc *tracking.Service
 	paymentsSvc *payments.Service
 	supportSvc  *support.Service
+	rateLimiter RateLimiter
 }
 
 // NewApp wires all domain services, cross-module hooks, HTTP routes, and background workers.
@@ -71,11 +72,26 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 	var queue *dispatch.RedisQueue
 	var dispatchWorker *dispatch.Worker
 	var trackingSvc *tracking.Service
+	var rateLimiter RateLimiter
 	if rdb != nil {
 		locStore = riders.NewRedisLocationStore(rdb)
 		queue = dispatch.NewRedisQueue(rdb)
-		dispatchWorker = dispatch.NewWorker(pool, locStore, queue, dispatch.DefaultWorkerConfig())
+		workerCfg := dispatch.DefaultWorkerConfig()
+		workerCfg.Batch = dispatch.BatchConfig{
+			Enabled:        cfg.EnableBatching,
+			MaxPickupKm:    cfg.MaxBatchPickupKm,
+			MaxDetourKm:    cfg.MaxBatchDetourKm,
+			MaxExtraETASec: cfg.MaxBatchExtraETASec,
+			BonusKm:        cfg.BatchBonusKm,
+			AvgSpeedKmh:    cfg.AvgSpeedKmh,
+		}
+		dispatchWorker = dispatch.NewWorker(pool, locStore, queue, workerCfg)
 		trackingSvc = tracking.NewService(pool, rdb, cfg.AvgSpeedKmh)
+		if cfg.RateLimitEnabled {
+			rateLimiter = NewRedisRateLimiter(rdb)
+		}
+	} else if cfg.RateLimitEnabled {
+		rateLimiter = NewMemoryRateLimiter()
 	}
 
 	ridersSvc := riders.NewService(pool, locStore)
@@ -118,6 +134,7 @@ func NewApp(cfg config.Config, db *database.Client) (*App, error) {
 		trackingSvc: trackingSvc,
 		paymentsSvc: paymentsSvc,
 		supportSvc:  supportSvc,
+		rateLimiter: rateLimiter,
 	}
 
 	httpServer := &http.Server{

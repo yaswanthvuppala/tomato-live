@@ -289,6 +289,7 @@
             "enum": ["PENDING_PAYMENT", "PLACED", "ACCEPTED", "READY", "ASSIGNED", "PICKED_UP", "DELIVERED", "CANCELLED"]
           },
           "total_paise": { "type": "integer", "format": "int64" },
+          "total": { "type": "integer", "format": "int64", "description": "Alias of total_paise in exact minor units (paise)." },
           "delivery_lat": { "type": "number" },
           "delivery_lng": { "type": "number" },
           "delivery_address": { "type": "string" },

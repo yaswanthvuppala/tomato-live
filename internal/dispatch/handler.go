@@ -3,7 +3,9 @@ package dispatch
 import (
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 
 	"tomato-live/internal/auth"
 	"tomato-live/internal/httputil"
@@ -87,6 +89,36 @@ func (s *Service) HandleAcceptOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, res)
+}
+
+// HandleGetSurge handles GET /api/ops/surge?lat=&lng=&radius_km= (admin-only).
+func (s *Service) HandleGetSurge(w http.ResponseWriter, r *http.Request) {
+	lat, err := strconv.ParseFloat(r.URL.Query().Get("lat"), 64)
+	if err != nil || math.IsNaN(lat) || math.IsInf(lat, 0) || lat < -90 || lat > 90 {
+		httputil.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "query param lat must be in [-90, 90]")
+		return
+	}
+	lng, err := strconv.ParseFloat(r.URL.Query().Get("lng"), 64)
+	if err != nil || math.IsNaN(lng) || math.IsInf(lng, 0) || lng < -180 || lng > 180 {
+		httputil.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "query param lng must be in [-180, 180]")
+		return
+	}
+	radiusKm := 3.0
+	if raw := r.URL.Query().Get("radius_km"); raw != "" {
+		parsed, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 || parsed > 25 {
+			httputil.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "query param radius_km must be in (0, 25]")
+			return
+		}
+		radiusKm = parsed
+	}
+
+	snap, err := s.GetZoneSurge(r.Context(), lat, lng, radiusKm)
+	if err != nil {
+		s.writeDomainError(w, r, err, "get zone surge failed")
+		return
+	}
+	httputil.WriteJSON(w, http.StatusOK, snap)
 }
 
 func (s *Service) writeDomainError(w http.ResponseWriter, r *http.Request, err error, logMsg string) {

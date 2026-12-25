@@ -199,6 +199,8 @@ func (s *Service) writeDomainError(w http.ResponseWriter, r *http.Request, err e
 		httputil.WriteError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
 	case errors.Is(err, ErrNotFound):
 		httputil.WriteError(w, r, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, ErrPaymentRequired):
+		httputil.WriteError(w, r, http.StatusConflict, "PAYMENT_REQUIRED", err.Error())
 	case errors.Is(err, ErrInvalidTransition), errors.Is(err, ErrConflict):
 		httputil.WriteError(w, r, http.StatusConflict, "CONFLICT", err.Error())
 	default:

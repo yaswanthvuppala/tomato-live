@@ -264,9 +264,20 @@ func TestOrdersIdempotencyConcurrencyAndRBACIntegration(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("rider creating menu item status = %d, want 403", code)
 	}
-	// Advance order to PLACED directly to simulate Day 4/M6 payment settlement.
+	// Advance order to PLACED without settling payment yet -> restaurant accept must fail with 409 PAYMENT_REQUIRED.
 	if _, err := db.Pool().Exec(ctx, `UPDATE orders SET status = 'PLACED', placed_at = NOW() WHERE id = $1`, firstOrderID); err != nil {
 		t.Fatalf("seed PLACED status: %v", err)
+	}
+	code, raw, _ = doJSON(t, http.MethodPost, ts.URL+"/api/orders/"+firstOrderID+"/status", restaurant.Token, nil, map[string]string{
+		"status": orders.StatusAccepted,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("unpaid PLACED -> ACCEPTED status = %d, want 409 (body=%s)", code, raw)
+	}
+
+	// Simulate M6 payment settlement so PLACED -> ACCEPTED can proceed.
+	if _, err := db.Pool().Exec(ctx, `UPDATE payments SET status = 'SUCCEEDED', updated_at = NOW() WHERE order_id = $1`, firstOrderID); err != nil {
+		t.Fatalf("seed SUCCEEDED payment: %v", err)
 	}
 
 	// Customer trying a restaurant-only PLACED -> ACCEPTED transition gets 403.

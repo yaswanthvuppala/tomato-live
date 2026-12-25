@@ -33,6 +33,7 @@ var (
 	ErrValidation           = errors.New("validation error")
 	ErrNotFound             = errors.New("not found")
 	ErrConflict             = errors.New("conflict")
+	ErrPaymentRequired      = errors.New("payment must succeed before accepting order")
 	ErrIdempotencyKeyReused = errors.New("idempotency key reused with a different request payload")
 )
 
@@ -631,6 +632,27 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		}
 	}
 
+	// Lock order for payment guard: payments -> orders (matches internal/payments/webhook.go).
+	if toStatus == StatusAccepted {
+		var paymentStatus string
+		err := tx.QueryRow(ctx, `
+			SELECT status
+			FROM payments
+			WHERE order_id = $1
+			FOR UPDATE`,
+			orderID,
+		).Scan(&paymentStatus)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Order{}, ErrPaymentRequired
+			}
+			return Order{}, fmt.Errorf("lock payment row for accept: %w", err)
+		}
+		if paymentStatus != "SUCCEEDED" {
+			return Order{}, fmt.Errorf("%w: payment status is %s", ErrPaymentRequired, paymentStatus)
+		}
+	}
+
 	// Lock order: riders -> dispatch_offers -> orders.
 	// Expire any PENDING offer before updating orders when cancelling a READY order.
 	if meta.status == StatusReady && toStatus == StatusCancelled {
@@ -1014,6 +1036,19 @@ func validCoords(lat, lng float64) bool {
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == pgErrUniqueViolation
+}
+
+// MarshalJSON emits both total_paise and total (identical minor-unit integer paise)
+// so automated clients reading order.total and existing consumers reading total_paise both succeed.
+func (o Order) MarshalJSON() ([]byte, error) {
+	type orderAlias Order
+	return json.Marshal(struct {
+		orderAlias
+		Total int64 `json:"total"`
+	}{
+		orderAlias: orderAlias(o),
+		Total:      o.TotalPaise,
+	})
 }
 
 func nullableTrimmed(s string) *string {

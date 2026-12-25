@@ -48,6 +48,7 @@ var expectedIndexes = []string{
 	"idx_dispatch_offers_rider_pending",
 	"idx_idempotency_keys_expires_at",
 	"idx_processed_webhooks_order_id",
+	"idx_orders_batch_id",
 }
 
 var expectedConstraints = []string{
@@ -58,6 +59,17 @@ var expectedConstraints = []string{
 	"chk_dispatch_offers_expiry",
 	"uq_idempotency_key_user_endpoint",
 	"chk_idempotency_keys_expiry",
+	"chk_dispatch_offers_surge_multiplier",
+	"chk_dispatch_offers_detour_km",
+}
+
+var expectedColumns = []struct {
+	table  string
+	column string
+}{
+	{"dispatch_offers", "surge_multiplier"},
+	{"dispatch_offers", "detour_km"},
+	{"orders", "batch_id"},
 }
 
 func main() {
@@ -207,11 +219,27 @@ func verifySchema(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 
+	for _, col := range expectedColumns {
+		var exists bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+			)`, col.table, col.column).Scan(&exists)
+		if err != nil {
+			return fmt.Errorf("check column %s.%s: %w", col.table, col.column, err)
+		}
+		if !exists {
+			missing = append(missing, "column:"+col.table+"."+col.column)
+		}
+	}
+
 	if len(missing) > 0 {
 		return fmt.Errorf("schema verification failed; missing: %s", strings.Join(missing, ", "))
 	}
 
-	log.Printf("schema verification passed: %d tables, %d indexes, %d named constraints",
-		len(expectedTables), len(expectedIndexes), len(expectedConstraints))
+	log.Printf("schema verification passed: %d tables, %d indexes, %d named constraints, %d additive columns",
+		len(expectedTables), len(expectedIndexes), len(expectedConstraints), len(expectedColumns))
 	return nil
 }
