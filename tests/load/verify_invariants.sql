@@ -10,6 +10,9 @@ DECLARE
     illegal_transitions   BIGINT;
     dup_payments          BIGINT;
     dup_webhooks          BIGINT;
+    oversized_batches     BIGINT;
+    bad_surge_offers      BIGINT;
+    bad_detour_offers     BIGINT;
 BEGIN
     -- 1. 0 orders have duplicate ACCEPTED dispatch_offers
     SELECT COUNT(*) INTO dup_accepted_orders
@@ -70,6 +73,24 @@ BEGIN
         HAVING COUNT(*) > 1
     ) t;
 
+    -- 6. Bonus batching/surge invariants: max 2 orders per batch_id, surge >= 1.0, detour <= 2.0 km
+    SELECT COUNT(*) INTO oversized_batches
+    FROM (
+        SELECT batch_id
+        FROM orders
+        WHERE batch_id IS NOT NULL
+        GROUP BY batch_id
+        HAVING COUNT(*) > 2
+    ) t;
+
+    SELECT COUNT(*) INTO bad_surge_offers
+    FROM dispatch_offers
+    WHERE surge_multiplier < 1.0;
+
+    SELECT COUNT(*) INTO bad_detour_offers
+    FROM dispatch_offers
+    WHERE detour_km IS NOT NULL AND (detour_km < 0 OR detour_km > 2.0);
+
     IF dup_accepted_orders > 0 THEN
         RAISE EXCEPTION 'INVARIANT VIOLATION: % orders have duplicate ACCEPTED offers', dup_accepted_orders;
     END IF;
@@ -88,8 +109,17 @@ BEGIN
     IF dup_webhooks > 0 THEN
         RAISE EXCEPTION 'INVARIANT VIOLATION: % duplicate event_id rows in processed_webhooks', dup_webhooks;
     END IF;
+    IF oversized_batches > 0 THEN
+        RAISE EXCEPTION 'INVARIANT VIOLATION: % batch_id groups exceed 2 orders', oversized_batches;
+    END IF;
+    IF bad_surge_offers > 0 THEN
+        RAISE EXCEPTION 'INVARIANT VIOLATION: % dispatch_offers have surge_multiplier < 1.0', bad_surge_offers;
+    END IF;
+    IF bad_detour_offers > 0 THEN
+        RAISE EXCEPTION 'INVARIANT VIOLATION: % dispatch_offers have invalid detour_km', bad_detour_offers;
+    END IF;
 
-    RAISE NOTICE 'ALL INVARIANTS PASSED (dup_accepted=0, multi_pending=0, bad_capacity=0, illegal_transitions=0, dup_payments=0, dup_webhooks=0)';
+    RAISE NOTICE 'ALL INVARIANTS PASSED (dup_accepted=0, multi_pending=0, bad_capacity=0, illegal_transitions=0, dup_payments=0, dup_webhooks=0, oversized_batches=0, bad_surge=0, bad_detour=0)';
 END $$;
 
 SELECT 'users' AS table_name, COUNT(*) AS row_count FROM users

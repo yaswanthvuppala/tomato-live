@@ -219,6 +219,8 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 	}
 
 	// Step 3: Conditionally assign orders (requires RowsAffected() == 1).
+	// Pair strictly into 2-order batches: only create a batch_id when the surviving active order
+	// has not already belonged to a previous batch (prevents rolling chains across a rider's shift).
 	var batchID *string
 	if activeOrders == 1 {
 		var existingOrderID string
@@ -231,11 +233,8 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 			LIMIT 1`,
 			riderID, orderID,
 		).Scan(&existingOrderID, &existingBatchID)
-		if err == nil {
+		if err == nil && (existingBatchID == nil || *existingBatchID == "") {
 			bid := existingOrderID
-			if existingBatchID != nil && *existingBatchID != "" {
-				bid = *existingBatchID
-			}
 			batchID = &bid
 			if _, err := tx.Exec(ctx, `
 				UPDATE orders
@@ -245,7 +244,7 @@ func (s *Service) AcceptOffer(ctx context.Context, actorID, riderID, offerID str
 			); err != nil {
 				return AcceptResult{}, fmt.Errorf("set batch_id on existing order: %w", err)
 			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return AcceptResult{}, fmt.Errorf("lookup active order for batching: %w", err)
 		}
 	}
