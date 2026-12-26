@@ -9,6 +9,8 @@ info:
     M5 (Realtime SSE Tracking & Haversine ETA), M6 (Signed Payment Webhooks),
     and M7 (Grounded Read-Only AI Support & Deterministic Delay Classifier).
 servers:
+  - url: https://52.66.133.152.nip.io
+    description: Production server (AWS EC2)
   - url: http://localhost:8081
     description: Local dev server (.env PORT=8081)
   - url: http://localhost:8080
@@ -571,7 +573,7 @@ paths:
             schema: { $ref: "#/components/schemas/CreateOrderRequest" }
       responses:
         "201":
-          description: Order created (or replayed with X-Idempotent-Replay: true)
+          description: "Order created (or replayed with X-Idempotent-Replay: true)"
           headers:
             X-Idempotent-Replay:
               schema: { type: string, example: "true" }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -192,6 +193,17 @@ func rateLimitMiddleware(limiter RateLimiter, bucket string, limit int, window t
 }
 
 func clientIPKey(r *http.Request) string {
+	// Behind Caddy, r.RemoteAddr is the Docker bridge IP shared by all callers.
+	// Caddy appends the connecting peer IP as the rightmost X-Forwarded-For entry,
+	// so scanning from the right avoids trusting spoofed client-supplied prefixes.
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil {
+				return ip.String()
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {
 		return host

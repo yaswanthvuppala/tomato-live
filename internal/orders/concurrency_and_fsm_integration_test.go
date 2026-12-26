@@ -328,7 +328,7 @@ func TestConcurrentWebhookReplayVsManualAcceptIntegration(t *testing.T) {
 		})
 	var ord orders.Order
 	_ = json.Unmarshal(raw, &ord)
-	// Start at PLACED with PENDING payment so both webhook and manual accept race on payments -> orders.
+	// Start at PLACED with PENDING payment so both webhook and manual accept race on orders -> payments.
 	_, _ = db.Pool().Exec(ctx, `UPDATE orders SET status = 'PLACED', placed_at = NOW() WHERE id = $1`, ord.ID)
 
 	webhookRaw, _ := json.Marshal(map[string]any{

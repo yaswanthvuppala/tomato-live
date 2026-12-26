@@ -280,6 +280,7 @@ func (s *Service) ProcessWebhook(ctx context.Context, rawBody []byte, sigHeader 
 
 	case EventPaymentFailed:
 		// Step 4: Upsert payments as FAILED and keep order out of ACCEPTED.
+		// Guard against late out-of-order failure webhooks overwriting a SUCCEEDED payment.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO payments (order_id, provider_payment_id, amount_paise, currency, status, updated_at)
 			VALUES ($1, $2, $3, 'INR', 'FAILED', NOW())
@@ -287,7 +288,8 @@ func (s *Service) ProcessWebhook(ctx context.Context, rawBody []byte, sigHeader 
 			SET provider_payment_id = COALESCE(payments.provider_payment_id, EXCLUDED.provider_payment_id),
 			    amount_paise = EXCLUDED.amount_paise,
 			    status = 'FAILED',
-			    updated_at = NOW()`,
+			    updated_at = NOW()
+			WHERE payments.status <> 'SUCCEEDED'`,
 			orderID, payload.ID, totalPaise,
 		); err != nil {
 			return WebhookResult{}, fmt.Errorf("upsert failed payment: %w", err)

@@ -586,7 +586,7 @@ func (s *Service) lookupIdempotency(ctx context.Context, key, userID, endpoint, 
 
 // TransitionOrderStatus advances an order using the explicit FSM and conditional UPDATE
 // (checking RowsAffected() == 1) plus an append-only order_status_history entry in one tx.
-// Lock order when releasing a rider: riders -> orders (matches global deadlock-prevention rule).
+// Global lock order: riders -> dispatch_offers -> orders -> payments.
 func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orderID string, req TransitionStatusRequest) (Order, error) {
 	toStatus := strings.ToUpper(strings.TrimSpace(req.Status))
 	if !IsValidStatus(toStatus) {
@@ -632,10 +632,30 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		}
 	}
 
-	// Lock order for payment guard: payments -> orders (matches internal/payments/webhook.go).
+	// Lock order: riders -> dispatch_offers -> orders -> payments.
+	// When accepting (PLACED -> ACCEPTED), lock orders BEFORE payments to match
+	// internal/payments/webhook.go and prevent AB-BA deadlocks under concurrent webhooks.
 	if toStatus == StatusAccepted {
-		var paymentStatus string
+		var lockedStatus string
 		err := tx.QueryRow(ctx, `
+			SELECT status
+			FROM orders
+			WHERE id = $1
+			FOR UPDATE`,
+			orderID,
+		).Scan(&lockedStatus)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Order{}, fmt.Errorf("%w: order not found", ErrNotFound)
+			}
+			return Order{}, fmt.Errorf("lock order row for accept: %w", err)
+		}
+		if lockedStatus != meta.status {
+			return Order{}, fmt.Errorf("%w: order state changed concurrently", ErrConflict)
+		}
+
+		var paymentStatus string
+		err = tx.QueryRow(ctx, `
 			SELECT status
 			FROM payments
 			WHERE order_id = $1
@@ -653,7 +673,7 @@ func (s *Service) TransitionOrderStatus(ctx context.Context, actorID, role, orde
 		}
 	}
 
-	// Lock order: riders -> dispatch_offers -> orders.
+	// Lock order: riders -> dispatch_offers -> orders -> payments.
 	// Expire any PENDING offer before updating orders when cancelling a READY order.
 	if meta.status == StatusReady && toStatus == StatusCancelled {
 		if _, err := tx.Exec(ctx, `

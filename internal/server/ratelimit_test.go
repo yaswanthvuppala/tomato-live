@@ -120,3 +120,50 @@ func TestWebhookExemptFromRateLimiting(t *testing.T) {
 		}
 	}
 }
+
+func TestClientIPKeyForwardedFor(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       string
+	}{
+		{
+			name:       "single forwarded IP behind Caddy",
+			remoteAddr: "172.18.0.5:54321",
+			xff:        "203.0.113.10",
+			want:       "203.0.113.10",
+		},
+		{
+			name:       "spoofed prefix uses rightmost valid IP appended by Caddy",
+			remoteAddr: "172.18.0.5:54321",
+			xff:        "1.2.3.4, 198.51.100.7",
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "invalid XFF falls back to RemoteAddr host",
+			remoteAddr: "10.0.0.9:8080",
+			xff:        "not-an-ip",
+			want:       "10.0.0.9",
+		},
+		{
+			name:       "no XFF uses RemoteAddr host",
+			remoteAddr: "10.0.0.1:12345",
+			xff:        "",
+			want:       "10.0.0.1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if got := clientIPKey(req); got != tc.want {
+				t.Fatalf("clientIPKey() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

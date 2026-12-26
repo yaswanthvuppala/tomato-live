@@ -127,3 +127,30 @@ go test -tags=integration -race ./...
 BASE_URL=http://localhost:8080 WEBHOOK_SECRET=whsec_aiopen_r2_test k6 run tests/load/dispatch.js
 psql "$DATABASE_URL" -f tests/load/verify_invariants.sql
 ```
+
+## Test Logins / Seeding
+
+No default user passwords are hardcoded in the repository. Create test accounts using either flow:
+
+1. **Standard auth flow** (roles: `customer`, `restaurant`, `rider`; `admin` self-registration is blocked):
+   ```bash
+   curl -X POST http://localhost:8080/api/auth/register \
+     -H "Content-Type: application/json" \
+     -d '{"email":"demo.customer@example.com","password":"ChangeMe123!","name":"Demo Customer","role":"customer"}'
+
+   curl -X POST http://localhost:8080/api/auth/login \
+     -H "Content-Type: application/json" \
+     -d '{"email":"demo.customer@example.com","password":"ChangeMe123!"}'
+   ```
+2. **Bulk actor seeding** (when `ENABLE_EVAL_HOOKS=true`; provisions riders, restaurants with a default menu item, customers, Redis presence keys, and signed JWTs in one call):
+   ```bash
+   curl -X POST http://localhost:8080/api/eval/actors \
+     -H "Content-Type: application/json" \
+     -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+   ```
+
+## AI Usage Log
+
+- **Tools used:** Antigravity (AI coding assistant) for incremental architecture planning, Go/SQL implementation scaffolding (M1–M7), OpenAPI spec drafting, AWS EC2 deployment templates, and `WALKTHROUGH.md` / `ARCHITECTURE.md` documentation.
+- **Human verification & review:** All SQL schemas, global row-lock ordering (`riders -> dispatch_offers -> orders -> payments`), idempotency/webhook signature verification, Redis presence pipelines, OpenAPI YAML parsing, and race-enabled Go tests (`go build ./...`, `go vet ./...`, `go test -race ./...`) were reviewed and audited prior to submission.
+
